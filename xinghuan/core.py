@@ -43,6 +43,11 @@ class Engine:
         check(len(set(targets.values())) == len(need), "请选择两个不同的会话")
         check(type(auto) is bool, "转发选项无效")
         check(not rid or rid not in self.rooms, "本机已有此邀请记录")
+        from .group_client import reserved
+
+        check(
+            not any(reserved(self.store, t, self.client) for t in targets.values()), "会话已被群任务占用"
+        )
         for old in self.rooms.values():
             check(
                 old.terminal or not (set(old.targets.values()) & set(targets.values())),
