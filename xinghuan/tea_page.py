@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 
 from .common import Problem, validation
 from .compose import Method, Number, Picker, confirm, field
+from .group_page import GroupPage
 from .tea import SITE, name
 from .team import DEFAULT_ROLES, STARTERS
 from .visual import GRAY, INK, PINE, RUST, Seat, box, btn, font, ico, label, panel, row, scroll
@@ -140,6 +141,11 @@ class TeaPage(QWidget):
         head.addWidget(self.title)
         head.addStretch()
         self.account = btn("星环茶室", self.settings, "link", h=32)
+        self.group = GroupPage(self, service)
+        self.groupbtn = btn("飞书群讨论", self.group.show, "link", h=32)
+        self.groupbtn.hide()
+        service.group_changed.connect(self.group_access)
+        head.addWidget(self.groupbtn)
         head.addWidget(self.account)
         base.addLayout(head)
         self.linkcard = panel()
@@ -336,6 +342,12 @@ class TeaPage(QWidget):
         index = self.choose_offer.currentIndex()
         return self.items[index] if 0 <= index < len(self.items) else None
 
+    def group_access(self, state):
+        available = self.connected or bool(state.get("label"))
+        self.groupbtn.setVisible(available)
+        if not available:
+            self.group.hide()
+
     def update_account(self, status):
         if self.device != status["device"] or (self.connected and not status["connected"]):
             self.recipient = None
@@ -351,6 +363,7 @@ class TeaPage(QWidget):
             "星环茶室  ·  " + clip(status["account"], 18) if self.connected else "星环茶室"
         )
         self.account.setEnabled(self.connected)
+        self.group_access(self.service.last_group or {})
         waiting = status["waiting"]
         self.retry.setVisible(waiting)
         self.connectbtn.setText("重新打开浏览器" if waiting else "连接星环茶室")

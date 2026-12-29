@@ -175,7 +175,7 @@ class GroupTurn:
         return Status(row["state"])
 
     @_guard
-    def begin(self, tid, job, anchor=None):
+    def begin(self, tid, job, anchor=None, *, allow=lambda: True):
         """Supply the trusted anchor on first binding. A replay only reads durable state."""
         key, material = _task(tid, job)
         row = self._load(key, material, anchor)
@@ -224,6 +224,10 @@ class GroupTurn:
 
         live = self.store.group_state("job", jid)
         result = self._result(live)
+        if result == Status.WAITING and not allow():
+            result = self.discard(rid, key["revision"])
+            if result != Status.DISCARDED:
+                return Status.ERROR
         if result == Status.DISCARDED:
             # Only this creator knows send has not been called. A replay cannot release the thread.
             with self.store.group_write():
@@ -247,14 +251,17 @@ class GroupTurn:
 
     @_guard
     def tick(self, tid, job=None, *, resume=False):
-        """Read at most once. Without the job, only drain discarded work after a restart."""
+        """Without a job, only verify completion. Never return or restore a reply."""
         if job is None:
             check(valid_id(tid), "线程无效")
             owner = self.store.group_state("thread", tid)
             row = self.store.group_state("job", owner) if owner else None
             check(
-                row and row["key"]["tid"] == tid and self._result(row) == Status.DISCARDED,
-                "仅可核对已废弃的任务",
+                row
+                and row["key"]["tid"] == tid
+                and "draft" not in row
+                and self._result(row) in (Status.DISCARDED, Status.BLOCKED, Status.PAUSED),
+                "仅可核对已废弃、拦截或超时的任务",
             )
         else:
             key, material = _task(tid, job)
@@ -262,7 +269,9 @@ class GroupTurn:
             check(row, "没有本机投递意图")
         jid = row["key"]["jobId"]
         state = Status(row["state"]) if "draft" not in row else None
-        if state != Status.WAITING and not (resume and state == Status.PAUSED):
+        if "end" in row or (
+            job is not None and state != Status.WAITING and not (resume and state == Status.PAUSED)
+        ):
             return self._result(row)
 
         try:
@@ -277,9 +286,11 @@ class GroupTurn:
             check(live, "投递意图已丢失")
             if live != row:
                 return self._result(live)
-            if state == Status.PAUSED:
+            if state == Status.PAUSED and job is not None:
                 live["since"] = self.now()
-            discarded = self._result(live) == Status.DISCARDED
+            # Terminal jobs can advance the anchor only through the exact-input
+            # discard path. Do not invalidate other jobs in this room revision.
+            discarded = job is None or self._result(live) == Status.DISCARDED
             try:
                 if turns is None:
                     result = Status.WAITING
@@ -297,7 +308,10 @@ class GroupTurn:
                 and self.now() - live["since"] >= WAIT_LIMIT
             ):
                 result = Status.PAUSED
-            if isinstance(result, Draft):
+            if job is None and state in (Status.BLOCKED, Status.PAUSED):
+                # Even if still running, this check must not revive polling for output.
+                live["state"] = Status.BLOCKED.value
+            elif isinstance(result, Draft):
                 live["end"] = live["observed"]
                 live["draft"] = result.body
                 del live["state"]

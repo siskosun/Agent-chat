@@ -13,6 +13,7 @@ from PySide6.QtCore import QObject, Signal, Slot
 from .codex import Codex
 from .common import Problem
 from .core import Engine
+from .group_client import GroupClient, reserved
 from .vault import Vault
 from .wire import encode_invite, preview
 
@@ -48,6 +49,7 @@ class Service(QObject):
     reply = Signal(str, object, str)
     updated = Signal(object)
     tea_changed = Signal(object)
+    group_changed = Signal(object)
     fatal = Signal(str)
     closed = Signal()
 
@@ -60,6 +62,8 @@ class Service(QObject):
         self.client = client or Codex()
         self.tea_api = tea_api
         self.last_tea = None
+        self.group = self.last_group = None
+        self.group_stop = threading.Event()
         self.stopping = threading.Event()
         self.interrupt = set()
         self.worker = threading.Thread(target=self._run, name="duet-worker", daemon=True)
@@ -83,6 +87,8 @@ class Service(QObject):
             self.subscribers[key] = callback
         if cmd == "action" and args["op"] in ("pause", "stop"):
             self.interrupt.add(args["rid"])
+        if cmd in ("group_unbind", "tea_revoke"):
+            self.group_stop.set()
         self.jobs.put((key, cmd, args))
 
     @Slot(str, object, str)
@@ -97,6 +103,8 @@ class Service(QObject):
 
     def dispatch(self, cmd, args):
         e = self.engine
+        if cmd.startswith("group_"):
+            return self.group.command(cmd[6:], **args)
         if cmd.startswith("tea_"):
             tea = e.tea
             if cmd == "tea_host":
@@ -104,6 +112,8 @@ class Service(QObject):
             if cmd == "tea_accept":
                 return tea.accept(e, **args)
             if cmd == "tea_revoke":
+                if self.group.binding:
+                    self.group.command("unbind")
                 tea.revoke()
                 for room in list(e.rooms.values()):
                     if room.wire.get("mode") == "tea":
@@ -118,6 +128,7 @@ class Service(QObject):
         if cmd == "threads":
             data = self.client.threads(**args)
             occupied = {tid for r in e.rooms.values() if not r.terminal for tid in r.targets.values()}
+            occupied.update(t["id"] for t in data["rows"] if reserved(e.store, t["id"], self.client))
             return {
                 **data,
                 "rows": [t for t in data["rows"] if t["id"] not in occupied],
@@ -147,6 +158,11 @@ class Service(QObject):
             if view != self.last_tea:
                 self.last_tea = view
                 self.tea_changed.emit(view)
+        if self.group:
+            current = self.group.view()
+            if current != self.last_group:
+                self.last_group = current
+                self.group_changed.emit(current)
         dirty = self.initial
         for rid in self.cache.keys() - rooms.keys():
             del self.cache[rid]
@@ -170,10 +186,14 @@ class Service(QObject):
             from .tea import Tea
 
             tea = self.engine.tea = Tea(store, self.tea_api)
+            self.group = GroupClient(
+                self.engine, stopped=lambda: self.stopping.is_set() or self.group_stop.is_set()
+            )
             self.update()
             while not self.stopping.is_set():
                 try:
                     active = any(not r.terminal or r.cancel_pending for r in self.engine.rooms.values())
+                    active = active or self.group.binding or self.group.pending
                     next_sync = tea.refresh_at - time.time() if tea.config else 10
                     job = self.jobs.get(timeout=max(0.02, min(next_sync, 0.19 if active else 10)))
                 except queue.Empty:
@@ -193,6 +213,8 @@ class Service(QObject):
                             safe_log(self.home, exc)
                         error = concise_error(exc)
                     finally:
+                        if cmd in ("group_unbind", "tea_revoke"):
+                            self.group_stop.clear()
                         if cmd == "action" and args["op"] in ("pause", "stop"):
                             self.interrupt.discard(args["rid"])
                     self.update()
@@ -223,6 +245,7 @@ class Service(QObject):
                         safe_log(self.home, exc)
                         tea.last_error = "茶室返回格式异常，请更新客户端"
                         tea.refresh_at = time.time() + 30
+                self.group.tick()
                 self.client.idle()
                 self.update()
             for r in list(self.engine.rooms.values()):
