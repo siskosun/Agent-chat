@@ -1,9 +1,11 @@
 """Atomic per-room state. The Windows build never writes unprotected payloads."""
 
 import ctypes as ct
+import hashlib
 import json
 import os
 import sqlite3
+from contextlib import contextmanager
 from ctypes import wintypes as w
 from pathlib import Path
 
@@ -64,6 +66,32 @@ class Vault:
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY,version INTEGER NOT NULL,payload BLOB NOT NULL)"
         )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS group_turns(id BLOB PRIMARY KEY, payload BLOB NOT NULL)"
+        )
+
+    @contextmanager
+    def group_write(self):
+        """Serialize the read/check/write of a group intent across Vault connections."""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            yield
+
+    def group_state(self, kind, key, value=None):
+        """Only a lookup digest is cleartext. Seal the index target with the value."""
+        identity = [kind, key]
+        index = hashlib.sha256(pack(identity)).digest()
+        if value is not None:
+            check(self.db.in_transaction, "群任务状态需在事务内保存")
+            data = self.codec(pack({"id": identity, "value": value}))
+            self.db.execute("INSERT OR REPLACE INTO group_turns VALUES (?,?)", (index, data))
+            return
+        row = self.db.execute("SELECT payload FROM group_turns WHERE id=?", (index,)).fetchone()
+        if row is None:
+            return None
+        record = json.loads(self.codec(row[0], True))
+        check(record["id"] == identity, "群任务记录不一致")
+        return record["value"]
 
     def put(self, r):
         payload = self.codec(pack(r.plain()))
