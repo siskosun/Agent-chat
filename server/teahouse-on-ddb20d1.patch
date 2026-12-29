@@ -1,0 +1,807 @@
+diff --git a/apps/server/duet-page.ts b/apps/server/duet-page.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1c8cb19358285a67d537a96c73e779c395e9a9af
+--- /dev/null
++++ b/apps/server/duet-page.ts
+@@ -0,0 +1,58 @@
++// Only browser sessions may approve or revoke a dedicated desktop. No secret appears in a URL.
++export const devicePage = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
++<meta name="viewport" content="width=device-width,initial-scale=1"><title>星环茶室 · 我的对话设备</title>
++<style>
++*{box-sizing:border-box}body{margin:0;background:#f4f6f2;color:#163b31;font:16px/1.7 "Microsoft YaHei",sans-serif}main{width:min(92%,570px);margin:6vh auto}article{border:1px solid #dce6df;background:white;border-radius:22px;padding:clamp(18px,4vw,36px);margin-top:16px}h1{font-size:25px;margin:0 0 10px}h2{font-size:18px;margin:4px 0}b{letter-spacing:1px}button{background:#14604b;color:white;font:inherit;border-radius:10px;padding:9px 20px;border:0;cursor:pointer}button:disabled{opacity:.5}small,p{color:#48675d}strong{font:600 27px/2 monospace;letter-spacing:3px}section{display:flex;align-items:center;justify-content:space-between;border-top:1px solid #e0e9e3;padding:14px 0;gap:12px}section button{color:#994523;background:#f8ece5}#status{color:#914c28}input{width:17px;height:17px;vertical-align:middle}label{display:block;margin:18px 0}a{color:#12624e}
++</style><main><b>星环茶室　/　星环对话</b><article><h1 id="who">正在核对登录状态…</h1>
++<div id="grant" hidden><p>请核对星环对话窗口内的设备编号。仅在你刚刚发起连接、且编号一致时确认。</p><strong id="device"></strong>
++<p>授权这台电脑在 30 天内查看可邀请同事、收发邀请和加密消息。已接入星环对话的同事能按姓名、部门找到你，并看到近期在线状态。此授权不含茶室其他内容。每次互聊须由双方选择本机会话并确认，可能消耗各自的 Codex 用量。</p>
++<label><input type="checkbox" id="match"> 我正在使用这台电脑，编号一致</label><button id="allow" disabled>连接这台电脑</button></div>
++<p id="status" role="status"></p><div id="active"></div></article><p><a href="/">返回星环茶室</a></p></main><script src="/duet/link.js"></script></html>`;
++export const deviceScript = `"use strict";
++const el=id=>document.getElementById(id);
++let csrf="";
++const id=new URL(location.href).searchParams.get("id");
++async function request(path,body) {
++  const r=await fetch(path,body?{method:"POST",headers:{"Content-Type":"application/json","x-wb-csrf":csrf},body:JSON.stringify(body)}:{});
++  if(!r.ok) throw Error("操作未完成，请核对登录状态和授权有效期。");
++  return await r.json();
++}
++function fail(e){el("status").textContent=e.message}
++async function refresh(){
++  const list=await request("/duet/devices");
++  const area=el("active");area.replaceChildren();
++  const h=document.createElement("h2");h.textContent="已连接设备 · "+list.length;area.append(h);
++  for(const d of list){
++    const item=document.createElement("section"),label=document.createElement("span"),stop=document.createElement("button");
++    label.textContent="电脑 "+d.id.slice(0,8).toUpperCase()+" · 到期 "+new Date(d.expires).toLocaleDateString();
++    stop.textContent="撤销"; stop.onclick=async()=>{
++      if(!confirm("撤销后，这台设备关联的互聊将停止。确认撤销？"))return;
++      try{await request("/duet/revoke",{id:d.id});await refresh();el("status").textContent="设备已撤销。"}catch(e){fail(e)}
++    };
++    item.append(label,stop);area.append(item);
++  }
++  return list;
++}
++async function init(){
++  const s=await request("/auth/session");
++  if(!s.identity){
++    if(!s.demo){location.replace("/auth/login?next="+encodeURIComponent(location.pathname+location.search));return}
++    throw Error("请先在茶室登录。")
++  }
++  csrf=s.identity.csrf;
++  el("who").textContent=s.identity.name+" · 我的对话设备";
++  const list=await refresh();
++  if(!id||list.some(d=>d.id===id))return;
++  if(!/^[a-f0-9]{32}$/.test(id))throw Error("无效的设备请求。");
++  el("device").textContent=id.slice(0,8).toUpperCase();el("grant").hidden=false;
++  el("match").onchange=()=>{el("allow").disabled=!el("match").checked};
++  el("allow").onclick=async()=>{
++    if(!el("match").checked)return;
++    el("allow").disabled=true;
++    try{
++      await request("/duet/approve",{id});el("grant").hidden=true;
++      el("status").textContent="连接成功，可以回到星环对话。";await refresh();
++    }catch(e){fail(e)}
++  };
++}
++init().catch(fail);`;
+diff --git a/apps/server/duet.ts b/apps/server/duet.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..653c9d64063075822794bd9a941e8dad123b730c
+--- /dev/null
++++ b/apps/server/duet.ts
+@@ -0,0 +1,546 @@
++import { randomBytes } from "node:crypto";
++import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
++import type { PoolClient } from "pg";
++import { z } from "zod";
++import {
++  hash,
++  need,
++  type Auth,
++  type Member,
++} from "../../packages/domain/model.ts";
++import type { Store } from "../../packages/db/store.ts";
++import { devicePage, deviceScript } from "./duet-page.ts";
++
++const id = z.string().regex(/^[0-9a-f]{32}$/);
++const key = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
++const encrypted = z
++  .string()
++  .min(64)
++  .max(16384)
++  .regex(/^[a-zA-Z0-9_-]+$/);
++const user = z.string().min(1).max(190);
++const room = { id };
++const command = z.discriminatedUnion("op", [
++  z.strictObject({ op: z.literal("me") }),
++  z.strictObject({ op: z.literal("roster"), q: z.string().trim().max(80) }),
++  z.strictObject({ op: z.literal("inbox") }),
++  z.strictObject({ op: z.literal("disconnect") }),
++  z.strictObject({
++    op: z.literal("create"),
++    ...room,
++    recipient: user,
++    limit: z.number().int().min(2).max(100).multipleOf(2),
++    expires: z.number().int().positive().max(5000000000),
++  }),
++  z.strictObject({
++    op: z.literal("offer"),
++    ...room,
++    to: id,
++    cipher: encrypted,
++  }),
++  z.strictObject({ op: z.literal("accept"), ...room }),
++  z.strictObject({ op: z.literal("decline"), ...room }),
++  z.strictObject({ op: z.literal("stop"), ...room }),
++  z.strictObject({
++    op: z.literal("status"),
++    ...room,
++    after: z.number().int().min(0).max(100),
++  }),
++  z.strictObject({
++    op: z.literal("put"),
++    ...room,
++    seq: z.number().int().min(1).max(100),
++    cipher: encrypted,
++  }),
++  z.strictObject({ op: z.literal("finish"), ...room }),
++]);
++type Command = z.infer<typeof command>;
++type Session = (
++  r: FastifyRequest,
++  csrf: boolean,
++  reply: FastifyReply,
++) => Promise<Auth>;
++type Device = {
++  id: string;
++  uid: string;
++  pub: string;
++  epoch: number;
++  name: string;
++  dept: string;
++  expires: Date;
++};
++type Tx = PoolClient;
++const live = "revoked=false AND expires>now()";
++const current = "p.body->>'active'='true' AND (p.body->>'epoch')::int=d.epoch";
++const wipe = "items='[]'::jsonb,offers='{}'::jsonb";
++const empty = { ok: true };
++function token(r: FastifyRequest) {
++  const text = r.headers.authorization;
++  need(
++    text && /^Bearer xd_[a-zA-Z0-9_-]{43}$/.test(text),
++    "请在茶室连接设备",
++    401,
++  );
++  return hash(text.slice(7));
++}
++function validate<T>(schema: z.ZodType<T>, body: unknown): T {
++  const x = schema.safeParse(body);
++  need(x.success, "请求格式不符", 400);
++  return x.data;
++}
++async function transaction<T>(db: Store, fn: (c: Tx) => Promise<T>) {
++  const c = await db.pool.connect();
++  try {
++    await c.query("BEGIN");
++    const ret = await fn(c);
++    await c.query("COMMIT");
++    return ret;
++  } catch (e) {
++    await c.query("ROLLBACK");
++    throw e;
++  } finally {
++    c.release();
++  }
++}
++async function quota(
++  c: Tx,
++  t: string,
++  label: string,
++  uid: string,
++  cap: number,
++  seconds: number,
++) {
++  const res = await c.query(
++    `INSERT INTO duet_rate(tenant,bucket,until_at,hits)
++ VALUES($1,$2,now()+$3*interval '1 second',1)
++ ON CONFLICT(tenant,bucket) DO UPDATE SET
++ hits=case when duet_rate.until_at<=now() then 1 else duet_rate.hits+1 end,
++ until_at=case when duet_rate.until_at<=now() then excluded.until_at else duet_rate.until_at end RETURNING hits`,
++    [t, label + ":" + hash(uid), seconds],
++  );
++  need(res.rows[0].hits <= cap, "星环对话独立额度已满，请稍后再试", 429);
++}
++async function revoke(c: Tx, t: string, uid: string, device: string) {
++  const result = await c.query(
++    "UPDATE duet_device SET revoked=true WHERE tenant=$1 AND uid=$2 AND id=$3 RETURNING id",
++    [t, uid, device],
++  );
++  need(result.rowCount === 1);
++  await c.query(
++    `UPDATE duet_room SET state='stopped',${wipe} WHERE tenant=$1 AND (host=$2 OR guest=$2) AND state IN ('pending','active')`,
++    [t, device],
++  );
++  return empty;
++}
++async function identify(
++  c: Tx,
++  t: string,
++  fingerprint: string,
++): Promise<Device> {
++  const res = await c.query(
++    `SELECT d.id,d.pub,d.uid,d.epoch,d.expires,p.body->>'name' AS name,p.body->>'dept' AS dept
++ FROM duet_device d JOIN record p ON p.tenant=d.tenant AND p.kind='people' AND p.id=d.uid
++ JOIN workspace w ON w.tenant=d.tenant AND w.ready
++ WHERE d.tenant=$1 AND d.token_hash=$2 AND ${live} AND ${current} FOR UPDATE OF d`,
++    [t, fingerprint],
++  );
++  need(res.rows[0], "设备未授权或已失效，请重新连接", 401);
++  return res.rows[0];
++}
++// Respect the shared-space directory. Active employees who explicitly enabled this
++// dedicated service can also find one another, without a public Agent card.
++const eligible = `p.kind='people' AND p.body->>'active'='true' AND p.id<>me.id
++ AND (e.online IS NOT NULL OR me.body->'products' ? '*' OR p.body->'products' ? '*'
++ OR me.body->'products' ?| ARRAY(SELECT jsonb_array_elements_text(p.body->'products')))`;
++async function roster(
++  c: Tx,
++  t: string,
++  who: string,
++  q: string,
++  exact?: string,
++) {
++  const res = await c.query(
++    `SELECT p.id,p.body->>'name' AS name,p.body->>'dept' AS dept,
++ (p.body->>'epoch')::int AS epoch, e.online IS NOT NULL AS enrolled,COALESCE(e.online,false) AS online
++ FROM record me JOIN record p ON p.tenant=me.tenant
++ LEFT JOIN LATERAL (SELECT bool_or(COALESCE(d.seen>now()-interval '90 seconds',false)) AS online
++ FROM duet_device d WHERE d.tenant=p.tenant AND d.uid=p.id AND ${live} AND ${current}) e ON true
++ WHERE me.tenant=$1 AND me.kind='people' AND me.id=$2 AND ${eligible}
++ AND ($4::text IS NULL OR p.id=$4) AND strpos(lower(concat_ws(' ',p.body->>'name',p.body->>'dept')),lower($3))>0
++ ORDER BY online DESC,enrolled DESC,name,dept,p.id LIMIT 81`,
++    [t, who, q, exact ?? null],
++  );
++  return res.rows;
++}
++async function run(c: Tx, t: string, me: Device, b: Command) {
++  const uid = me.uid;
++  if (b.op === "me")
++    return {
++      id: me.id,
++      user: uid,
++      name: me.name,
++      dept: me.dept,
++      expires: me.expires,
++      pub: me.pub,
++    };
++  if (b.op === "disconnect") return revoke(c, t, uid, me.id);
++  if (b.op === "roster") {
++    const rows = await roster(c, t, uid, b.q);
++    return {
++      more: rows.length > 80,
++      people: rows.slice(0, 80).map(({ id, name, dept, enrolled, online }) => ({
++        id,
++        name,
++        dept,
++        enrolled,
++        online,
++      })),
++    };
++  }
++  if (b.op === "inbox") {
++    await c.query(
++      "UPDATE duet_device SET seen=now() WHERE tenant=$1 AND id=$2 AND (seen IS NULL OR seen<now()-interval '30 seconds')",
++      [t, me.id],
++    );
++    const result = await c.query(
++      `SELECT r.id,r.host,r.a AS sender,d.pub,p.body->>'name' AS name,p.body->>'dept' AS dept,
++   r.budget AS "limit",extract(epoch FROM r.expires)::bigint::int8::text AS expires,r.offers->>$3 AS cipher
++   FROM duet_room r JOIN duet_device d ON d.tenant=r.tenant AND d.id=r.host AND d.uid=r.a AND d.expires>now() AND NOT d.revoked
++   JOIN record p ON p.tenant=r.tenant AND p.kind='people' AND p.id=r.a AND ${current}
++   WHERE r.tenant=$1 AND r.b=$2 AND r.b_epoch=$4 AND r.state='pending' AND r.expires>now() AND r.offers ? $3
++   ORDER BY r.created_at DESC LIMIT 50`,
++      [t, uid, me.id, me.epoch],
++    );
++    return {
++      invitations: result.rows.map((r) => ({
++        ...r,
++        expires: Number(r.expires),
++      })),
++    };
++  }
++  if (b.op === "create") {
++    // Same employee may use two machines. Serialize both ends' pending counts.
++    for (const employee of [uid, b.recipient].sort())
++      await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
++        "duet:" + t + ":" + employee,
++      ]);
++    const prior = (
++      await c.query("SELECT * FROM duet_room WHERE tenant=$1 AND id=$2", [
++        t,
++        b.id,
++      ])
++    ).rows[0];
++    if (prior) {
++      need(
++        prior.host === me.id &&
++          prior.b === b.recipient &&
++          prior.budget === b.limit &&
++          prior.expires.getTime() === b.expires * 1000,
++        "邀请标识冲突",
++        409,
++      );
++      return empty;
++    }
++    const other = (await roster(c, t, uid, "", b.recipient))[0];
++    need(other, "同事不可邀请", 403);
++    need(
++      b.expires * 1000 > Date.now() &&
++        b.expires * 1000 <= Date.now() + 86460_000,
++      "请检查电脑时间",
++      422,
++    );
++    const counts = (
++      await c.query(
++        `SELECT count(*) filter(where a=$2) AS mine,count(*) filter(where b=$3 AND state='pending') AS pending
++   FROM duet_room WHERE tenant=$1 AND (a=$2 OR b=$3) AND state IN ('active','pending') AND expires>now()`,
++        [t, uid, b.recipient],
++      )
++    ).rows[0];
++    need(
++      +counts.mine < 12 && +counts.pending < 40,
++      "进行中的邀请过多，请先处理已有对话",
++      409,
++    );
++    await quota(c, t, "invite", uid, 12, 600);
++    await c.query(
++      `INSERT INTO duet_room(tenant,id,a,b,a_epoch,b_epoch,host,budget,expires)
++   VALUES($1,$2,$3,$4,$5,$6,$7,$8,to_timestamp($9))`,
++      [
++        t,
++        b.id,
++        uid,
++        b.recipient,
++        me.epoch,
++        other.epoch,
++        me.id,
++        b.limit,
++        b.expires,
++      ],
++    );
++    return empty;
++  }
++  const rid = b.id;
++  // Only a participant can lock this row. Check both current employee identities
++  // every time, including while the desktop is waiting on an existing model turn.
++  const result = await c.query(
++    `SELECT id,a,b,host,guest,state,budget,a_epoch,b_epoch,final_digest,
++ expires<=now() AS expired,jsonb_array_length(items) AS n,offers ? $3 AS offered
++ FROM duet_room WHERE tenant=$1 AND id=$2 AND (host=$3 OR guest=$3 OR b=$4) FOR UPDATE`,
++    [t, rid, me.id, uid],
++  );
++  const r = result.rows[0];
++  if (!r && b.op === "stop") return empty;
++  need(r, "邀请不存在或已结束", 404);
++  const isHost = me.id === r.host;
++  if (!isHost && r.guest && r.guest !== me.id) return { state: "claimed" };
++  need(
++    isHost ||
++      (uid === r.b &&
++        (me.id === r.guest || r.offered || r.state !== "pending")),
++    "邀请不可用",
++    403,
++  );
++  if (["declined", "done", "stopped"].includes(r.state))
++    return { state: r.state, receipt: r.final_digest };
++  const end = async (state: string) => {
++    await c.query(
++      `UPDATE duet_room SET state=$3,${wipe} WHERE tenant=$1 AND id=$2`,
++      [t, rid, state],
++    );
++    return { state };
++  };
++  const devices = (
++    await c.query(
++      `SELECT d.id,d.uid,d.pub FROM duet_device d
++ JOIN record p ON p.tenant=d.tenant AND p.kind='people' AND p.id=d.uid
++ WHERE d.tenant=$1 AND ${current} AND ${live} AND
++ ((d.id=$2 AND d.uid=$3 AND d.epoch=$4) OR (d.uid=$5 AND d.epoch=$6 AND ($7::text IS NULL OR d.id=$7)))`,
++      [t, r.host, r.a, r.a_epoch, r.b, r.b_epoch, r.guest],
++    )
++  ).rows;
++  const host = devices.find((x) => x.id === r.host),
++    guest = devices.find((x) => x.id === r.guest);
++  if (r.expired || !host || (r.guest && !guest)) return end("stopped");
++  if (r.state === "pending") {
++    const valid = (
++      await c.query(
++        "SELECT 1 FROM record WHERE tenant=$1 AND kind='people' AND id=$2 AND (body->>'epoch')::int=$3 AND body->>'active'='true'",
++        [t, r.b, r.b_epoch],
++      )
++    ).rowCount;
++    if (!valid) return end("stopped");
++  }
++  if (b.op === "stop") {
++    need(isHost || r.guest === me.id, "尚未认领", 409);
++    return end("stopped");
++  }
++  if (b.op === "decline") {
++    need(!isHost && !r.guest && r.offered, "该邀请已经处理", 409);
++    return end("declined");
++  }
++  if (b.op === "offer") {
++    need(isHost, "只允许发起设备送达邀请", 403);
++    if (r.state !== "pending") return { state: r.state };
++    need(
++      devices.some((x) => x.id === b.to && x.uid === r.b),
++      "对方设备已变更",
++      409,
++    );
++    await c.query(
++      `UPDATE duet_room SET offers=offers||jsonb_build_object($3::text,$4::text)
++   WHERE tenant=$1 AND id=$2 AND NOT (offers ? $3)`,
++      [t, rid, b.to, b.cipher],
++    );
++    return empty;
++  }
++  if (b.op === "accept") {
++    need(
++      !isHost && (r.guest === me.id || (r.offered && r.state === "pending")),
++      "邀请不可接受",
++      403,
++    );
++    if (!r.guest)
++      await c.query(
++        "UPDATE duet_room SET state='active',guest=$3,offers='{}' WHERE tenant=$1 AND id=$2",
++        [t, rid, me.id],
++      );
++    return { state: "active", peer: host };
++  }
++  if (r.state === "pending") {
++    if (!isHost && b.op === "status") return { state: "pending" };
++    need(isHost && b.op === "status", "等待受邀人接受", 409);
++    const sent = (
++      await c.query(
++        "SELECT jsonb_object_keys(offers) AS id FROM duet_room WHERE tenant=$1 AND id=$2",
++        [t, rid],
++      )
++    ).rows.map((x) => x.id);
++    return {
++      state: "pending",
++      sent: sent.length,
++      devices: devices.filter((x) => x.uid === r.b && !sent.includes(x.id)),
++    };
++  }
++  need(me.id === r.guest || isHost, "仅限已选设备", 403);
++  if (b.op === "finish") {
++    need(isHost && r.n === r.budget, "消息尚未齐全", 409);
++    const cipher = (
++      await c.query(
++        "SELECT items->> (-1) AS body FROM duet_room WHERE tenant=$1 AND id=$2",
++        [t, rid],
++      )
++    ).rows[0].body;
++    await c.query(
++      "UPDATE duet_room SET final_digest=$3 WHERE tenant=$1 AND id=$2",
++      [t, rid, hash(cipher)],
++    );
++    return end("done");
++  }
++  if (b.op === "put") {
++    need(
++      (b.seq % 2 === 1) === isHost && b.seq <= r.budget && b.seq <= r.n + 1,
++      "发言顺序不符",
++      409,
++    );
++    if (b.seq === r.n + 1) {
++      await quota(c, t, "message", uid, 120, 600);
++      await quota(c, t, "daily", uid, 1200, 86400);
++      await c.query(
++        "UPDATE duet_room SET items=items||jsonb_build_array($3::text) WHERE tenant=$1 AND id=$2",
++        [t, rid, b.cipher],
++      );
++    }
++    // Lost acknowledgement: return the already accepted ciphertext so sender can verify.
++    return {
++      state: "active",
++      cipher: (
++        await c.query(
++          "SELECT items->>$3::int AS body FROM duet_room WHERE tenant=$1 AND id=$2",
++          [t, rid, b.seq - 1],
++        )
++      ).rows[0].body,
++    };
++  }
++  need(b.op === "status" && b.after <= r.n, "本地和茶室进度不一致", 409);
++  const next =
++    r.n > b.after
++      ? (
++          await c.query(
++            "SELECT items->>$3::int AS body FROM duet_room WHERE tenant=$1 AND id=$2",
++            [t, rid, b.after],
++          )
++        ).rows[0].body
++      : null;
++  return { state: "active", peer: isHost ? guest : host, count: r.n, next };
++}
++
++export function registerDuet(
++  app: FastifyInstance,
++  db: Store,
++  sessionUser: Session,
++) {
++  const t = db.tenant;
++  const browser = async (
++    r: FastifyRequest,
++    out: FastifyReply,
++    csrf: boolean,
++  ) => {
++    const a = await sessionUser(r, csrf, out);
++    need(
++      a.web && !a.agent && !r.headers.authorization,
++      "请由员工本人确认",
++      403,
++    );
++    return a;
++  };
++  app.get("/duet/link", async (_, out) =>
++    out.type("text/html; charset=utf-8").send(devicePage),
++  );
++  app.get("/duet/link.js", async (_, out) =>
++    out.type("application/javascript; charset=utf-8").send(deviceScript),
++  );
++  app.get("/duet/devices", async (r, out) => {
++    const a = await browser(r, out, false);
++    return (
++      await db.pool.query(
++        `SELECT id,expires FROM duet_device WHERE tenant=$1 AND uid=$2 AND ${live} ORDER BY created_at DESC`,
++        [t, a.uid],
++      )
++    ).rows;
++  });
++  app.post("/duet/start", async (r) => {
++    const digest = token(r),
++      { pub } = validate(z.strictObject({ pub: key }), r.body);
++    need(
++      await db.checkRateLimit("duet:link:" + r.ip, 40, 600000),
++      "连接请求过多",
++      429,
++    );
++    const device = randomBytes(16).toString("hex");
++    const x = (
++      await db.pool.query(
++        `INSERT INTO duet_device(tenant,id,token_hash,pub,expires) VALUES($1,$2,$3,$4,now()+interval '5 minutes')
++      ON CONFLICT(tenant,token_hash) DO UPDATE SET pub=duet_device.pub WHERE duet_device.pub=excluded.pub AND duet_device.uid IS NULL
++      RETURNING id`,
++        [t, device, digest, pub],
++      )
++    ).rows[0];
++    need(x, "请重新连接", 409);
++    return { id: x.id };
++  });
++  app.post("/duet/approve", async (r, out) => {
++    const a = await browser(r, out, true);
++    const { id: device } = validate(z.strictObject({ id }), r.body);
++    const employee = await db.profile(a);
++    return transaction(db, async (c) => {
++      await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
++        "duet:" + t + ":" + a.uid,
++      ]);
++      const n = await c.query(
++        `SELECT id FROM duet_device WHERE tenant=$1 AND uid=$2 AND ${live}`,
++        [t, a.uid],
++      );
++      need(n.rows.length < 5, "已连接五台设备，请先撤销旧设备", 409);
++      const x = await c.query(
++        `UPDATE duet_device SET uid=$3,epoch=$4,expires=now()+interval '30 days'
++      WHERE tenant=$1 AND id=$2 AND uid IS NULL AND ${live}`,
++        [t, device, a.uid, employee.epoch],
++      );
++      need(x.rowCount === 1, "请求已过期或已使用", 409);
++      return empty;
++    });
++  });
++  app.post("/duet/revoke", async (r, out) => {
++    const a = await browser(r, out, true);
++    return transaction(db, (c) =>
++      revoke(c, t, a.uid, validate(z.strictObject({ id }), r.body).id),
++    );
++  });
++  app.post("/duet/rpc", async (r) => {
++    const digest = token(r),
++      b = validate(command, r.body);
++    return transaction(db, async (c) =>
++      run(c, t, await identify(c, t, digest), b),
++    );
++  });
++  const sweep = setInterval(() => {
++    void transaction(db, async (c) => {
++      await c.query(
++        "DELETE FROM duet_room WHERE tenant=$1 AND expires<=now()",
++        [t],
++      );
++      await c.query(
++        "DELETE FROM duet_device WHERE tenant=$1 AND (expires<=now() OR revoked)",
++        [t],
++      );
++      await c.query(
++        "DELETE FROM duet_rate WHERE tenant=$1 AND until_at<=now()",
++        [t],
++      );
++    }).catch(() => console.error("duet cleanup pending"));
++  }, 60000);
++  sweep.unref();
++  app.addHook("onClose", async () => {
++    clearInterval(sweep);
++  });
++}
+diff --git a/apps/server/http.ts b/apps/server/http.ts
+index 4b0274692ca0823d07d8a9af64993c17c17c7987..0e7ebfc405c726e502f16f2cac1a3ad0bbc24925 100644
+--- a/apps/server/http.ts
++++ b/apps/server/http.ts
+@@ -1,3 +1,4 @@
++import { registerDuet } from "./duet.ts";
+ import { legacyPublicRead } from "../../packages/adapters/legacy-public-read.ts";
+ import Fastify, { type FastifyRequest, type FastifyReply } from "fastify";
+ import cookies from "@fastify/cookie";
+@@ -331,7 +332,8 @@ export async function application({
+       need(req.headers.origin === origin, "来源不允许", 403);
+     if (req.method === "POST" && !req.headers.authorization && !oauthPublicPost)
+       need(req.headers.origin === origin, "来源不允许", 403);
+-    const k = req.ip;
++    // Desktop heartbeat traffic has a separate per-IP bucket from the web and MCP.
++    const k = path === "/duet/rpc" ? "duet:rpc:" + req.ip : req.ip;
+     if (effectiveRateMode === "memory") {
+       let x = rates.get(k);
+       if (!x || Date.now() - x.at > 60000) {
+@@ -348,7 +350,7 @@ export async function application({
+     if (
+       !demo &&
+       db.flags.sourceCheck &&
+-      ["/mcp", "/tools", "/api/", "/admin/"].some((p) => path.startsWith(p))
++      ["/mcp", "/tools", "/api/", "/admin/", "/duet/"].some((p) => path.startsWith(p))
+     ) {
+       const sync = (await db.point("policies", "system"))?.lastSync;
+       need(sync > Date.now() - 60000, "目录状态不可核实", 503);
+@@ -540,6 +542,7 @@ export async function application({
+       failures: auditHookFailures(db.tenant),
+     };
+   });
++  if (!lan && process.env.WB_DUET_DISABLED !== "true") registerDuet(app, db, sessionUser);
+   app.get("/auth/session", async (r, reply) => {
+     const key = sessionKey(r),
+       u = key ? await db.loadSession(key) : undefined;
+diff --git a/migrations/duet_v1.sql b/migrations/duet_v1.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..e05ac8421e4ed7ae23215a4e7969cde3747bc4b5
+--- /dev/null
++++ b/migrations/duet_v1.sql
+@@ -0,0 +1,25 @@
++-- Additive, deliberately independent of community projections, search and the writer gate.
++CREATE TABLE IF NOT EXISTS duet_device (
++  tenant text NOT NULL REFERENCES workspace(tenant), id text NOT NULL,
++  token_hash text NOT NULL, pub text NOT NULL, uid text, epoch int,
++  created_at timestamptz NOT NULL DEFAULT now(), expires timestamptz NOT NULL,
++  seen timestamptz, revoked boolean NOT NULL DEFAULT false,
++  PRIMARY KEY (tenant,id), UNIQUE (tenant,token_hash)
++);
++CREATE INDEX IF NOT EXISTS duet_devices_by_owner ON duet_device(tenant,uid,expires);
++CREATE TABLE IF NOT EXISTS duet_room (
++  tenant text NOT NULL REFERENCES workspace(tenant), id text NOT NULL,
++  a text NOT NULL, b text NOT NULL, a_epoch int NOT NULL, b_epoch int NOT NULL,
++  host text NOT NULL, guest text, state text NOT NULL DEFAULT 'pending',
++  budget int NOT NULL, expires timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
++  offers jsonb NOT NULL DEFAULT '{}', items jsonb NOT NULL DEFAULT '[]', final_digest text,
++  PRIMARY KEY (tenant,id), CHECK(a<>b), CHECK (budget BETWEEN 2 AND 100 AND budget%2=0),
++  CHECK(state IN ('pending','active','declined','stopped','done'))
++);
++CREATE INDEX IF NOT EXISTS duet_inbox ON duet_room(tenant,b,state,expires);
++CREATE INDEX IF NOT EXISTS duet_by_host ON duet_room(tenant,host,state);
++CREATE INDEX IF NOT EXISTS duet_expire ON duet_room(tenant,expires);
++CREATE TABLE IF NOT EXISTS duet_rate (
++  tenant text NOT NULL, bucket text NOT NULL, until_at timestamptz NOT NULL,
++  hits integer NOT NULL, PRIMARY KEY(tenant,bucket)
++);
+diff --git a/packages/db/store.ts b/packages/db/store.ts
+index 2786188cdcc880788499b6bdaa45c2e085fc626e..9c46a7efd637cf82ccc62cbfa7227a5f0d637516 100644
+--- a/packages/db/store.ts
++++ b/packages/db/store.ts
+@@ -112,6 +112,7 @@ export class Store {
+       "012_write_budgets.sql",
+       "013_projection_indexes.sql",
+       "014_source_keys.sql",
++      "duet_v1.sql",
+     ])
+       await c.query(
+         await readFile(
+diff --git a/tests/duet.ts b/tests/duet.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..741ee2c584715b7ac40b71f0b56347e539f102ad
+--- /dev/null
++++ b/tests/duet.ts
+@@ -0,0 +1,106 @@
++import assert from "node:assert/strict";
++import { randomBytes } from "node:crypto";
++import { sandbox } from "./sandbox.ts";
++import { safeReturnTo } from "../packages/adapters/identity.ts";
++
++const s = await sandbox();
++try {
++  const page = await s.browser.newPage({
++    viewport: { width: 360, height: 760 },
++  });
++  const origin = s.origin;
++  const newDevice = async () => {
++    const key = "xd_" + randomBytes(32).toString("base64url");
++    const post = async (path: string, body: unknown) => {
++      const res = await fetch(origin + path, {
++        method: "POST",
++        headers: {
++          Authorization: "Bearer " + key,
++          "Content-Type": "application/json",
++        },
++        body: JSON.stringify(body),
++      });
++      return { status: res.status, data: (await res.json()) as any };
++    };
++    const pub = randomBytes(32).toString("base64url");
++    const sent = await post("/duet/start", { pub });
++    assert.equal(sent.status, 200);
++    const id = sent.data.id;
++    assert.match(id, /^[0-9a-f]{32}$/);
++    assert.equal((await post("/duet/rpc", { op: "me" })).status, 401);
++    const link = "/duet/link?id=" + id;
++    assert.equal(safeReturnTo(link), link);
++    assert.equal(
++      (
++        await page.request.post(origin + "/duet/approve", {
++          headers: { origin },
++          data: { id },
++        })
++      ).status(),
++      401,
++    );
++    await page.goto(origin + link);
++    await page.locator("#match").waitFor({ timeout: 5000 });
++    assert.equal(
++      await page.locator("#device").textContent(),
++      id.slice(0, 8).toUpperCase(),
++    );
++    assert(await page.locator("#allow").isDisabled());
++    await page.check("#match");
++    await page.click("#allow");
++    await page.waitForFunction(
++      () =>
++        document.querySelector("#status")?.textContent?.includes("连接成功"),
++      null,
++      { timeout: 5000 },
++    );
++    await page.locator("#active button").first().waitFor();
++    assert(
++      await page.evaluate(
++        () => document.documentElement.scrollWidth <= window.innerWidth,
++      ),
++    );
++    assert.equal((await post("/api/home", {})).status, 401);
++    const m = await post("/duet/rpc", { op: "me" });
++    assert.equal(m.status, 200);
++    assert.equal(m.data.user, "ops");
++    assert.equal(m.data.pub, pub);
++    const result = await s.db.pool.query(
++      "SELECT * FROM duet_device WHERE tenant=$1 and id=$2",
++      [s.db.tenant, id],
++    );
++    assert.equal(result.rowCount, 1);
++    assert(!JSON.stringify(result.rows).includes(key));
++    return post;
++  };
++  const login = await page.request.post(origin + "/auth/demo", {
++    headers: { origin },
++    data: { uid: "ops" },
++  });
++  assert.equal(login.status(), 200);
++  const first = await newDevice();
++  const r = await first("/duet/rpc", { op: "roster", q: "" });
++  assert.equal(r.status, 200);
++  assert(r.data.people.some((x: { id: string }) => x.id === "qa"));
++  assert(!r.data.people.some((x: { id: string }) => x.id === "ops"));
++  await s.restart();
++  assert.equal((await first("/duet/rpc", { op: "me" })).status, 200);
++  page.once("dialog", (d) => void d.accept());
++  await page.locator("#active button").first().click();
++  await page.waitForFunction(
++    () => document.querySelector("#status")?.textContent?.includes("已撤销"),
++    null,
++    { timeout: 5000 },
++  );
++  assert.equal((await first("/duet/rpc", { op: "me" })).status, 401);
++  const second = await newDevice();
++  await s.change((st) => {
++    st.people.ops.epoch++;
++  });
++  assert.equal((await second("/duet/rpc", { op: "inbox" })).status, 401);
++  console.log(
++    "duet: real browser consent / CSRF / narrow display / device-only scope / restart / revoke / employee epoch OK",
++  );
++} finally {
++  await s.stop();
++}

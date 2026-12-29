@@ -1,0 +1,28 @@
+Xinghuan Duet and optional Xinghuan Relay
+
+The desktop build dynamically loads the unmodified PySide6 Essentials and Shiboken6
+6.12.1 distribution, including Qt libraries and plugins. Qt is copyright The Qt Company
+and contributors. The corresponding libraries are used under LGPL v3. See licenses/
+LGPL-3.0.txt and GPL-3.0.txt. The libraries in _internal can be replaced with compatible
+versions. Modification for private use and reverse engineering for debugging such
+modifications to the LGPL libraries are permitted. This does not grant access to other
+users' accounts or to unrelated proprietary software.
+
+Sources and build information for these components:
+https://code.qt.io/cgit/pyside/pyside-setup.git/
+https://code.qt.io/cgit/qt/qtbase.git/
+https://code.qt.io/cgit/qt/qtsvg.git/
+https://download.qt.io/archive/qt/
+https://doc.qt.io/qt-6/licenses-used-in-qt.html
+https://pypi.org/project/PySide6-Essentials/6.12.1/
+https://pypi.org/project/shiboken6/6.12.1/
+
+CPython, CFFI, pycparser, PyNaCl and its bundled libsodium, Waitress, and the
+PyInstaller bootloader are provided under their respective licenses, where present.
+See the enclosed license texts. CPython source: https://www.python.org/downloads/
+PyNaCl source: https://github.com/pyca/pynacl
+Waitress source: https://github.com/Pylons/waitress
+PyInstaller source and exception: https://pyinstaller.org/en/stable/license.html
+Microsoft runtime files and third-party dependencies of Qt and Python remain subject
+to their respective terms. Codex itself is not distributed with the connector.
+This internal build does not contain account credentials or a provisioned server.

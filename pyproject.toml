@@ -1,0 +1,13 @@
+[project]
+name = "xinghuan-duet"
+version = "1.2.0"
+requires-python = ">=3.12"
+dependencies = ["PySide6-Essentials==6.12.1","PyNaCl==1.6.2"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 105
