@@ -1,5 +1,9 @@
 # 验证记录
 
+## M10 试点前离线复验
+
+Windows，星环 37a843f，Halo ad7d3a1（M08），本机 codex-cli 0.162.1。按下节配置已构建的 Halo 路径后，两次执行 `py -3.12 tools/check_group.py` 均退出 0，每次群消息 24 条、确认回答 5 条、剩余任务 0，均出现预期的 `room reject unavailable`。未调用真实 CLI。部署与实群待核实，按[双机试点手册](GROUP-PILOT.md)另记现场版本及结果。
+
 ## M09 群聊离线验收
 
 在 Windows 上准备两个检出目录。Halo 需包含 M08，并使用 Node.js 22.13 或更高版本。星环使用已激活的 Python 3.12 环境，安装依赖后，验收脚本只需要本机回环网络。以下 PowerShell 命令从星环根目录执行，可按实际位置替换 Halo 路径。
