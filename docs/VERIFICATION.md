@@ -1,5 +1,36 @@
 # 验证记录
 
+## M09 群聊离线验收
+
+在 Windows 上准备两个检出目录。Halo 需包含 M08，并使用 Node.js 22.13 或更高版本。星环使用已激活的 Python 3.12 环境，安装依赖后，验收脚本只需要本机回环网络。以下 PowerShell 命令从星环根目录执行，可按实际位置替换 Halo 路径。
+
+```powershell
+$env:TEAHOUSE_SOURCE = (Resolve-Path ../halo).Path
+Push-Location $env:TEAHOUSE_SOURCE
+try {
+    npm ci
+    if ($LASTEXITCODE) { throw "Halo 安装失败" }
+    npm run build
+    if ($LASTEXITCODE) { throw "Halo 构建失败" }
+} finally { Pop-Location }
+python -m pip install -r requirements-build.txt
+if ($LASTEXITCODE) { throw "星环依赖安装失败" }
+
+foreach ($run in 1..2) {
+    python tools/check_group.py
+    if ($LASTEXITCODE) { throw "第 $run 次群聊验收失败" }
+}
+python tools/check_tea.py
+if ($LASTEXITCODE) { throw "茶室回归失败" }
+python -m pytest
+```
+
+验收使用**模拟飞书与模拟 Codex**、两个空 Vault、临时 PostgreSQL 和真实 Halo HTTP 服务。无需飞书密钥、真实账号或桌面聊天记录。每次应看到 24 条群消息，其中 5 条为确认回答，剩余任务 0。回执丢失用例会打印一次 `room reject unavailable`，同一条消息重试后只展示一次。所有步骤通过且临时库退出后才打印通过计数。
+
+若返回非零，先看最后一个“检查”步骤及断言。可在临时检出中将 `tools/group_events.json` 的单问从 A 改成 B，验证单问步骤失败。此时只有 A 绑定设备。该检查不覆盖真实群、真实 Codex 或双机网络。
+
+另可运行 `python tools/check_group.py --check-timeout`。它会启动两套独立的 Windows 沙箱，让其中一套建库后挂起。预期退出码为 1，且必须同时看到“预期超时，已确认临时库退出、目录移除、对照库仍可查询”。若系统无法分配独立作业对象，脚本会在建库前失败。
+
 ## 1.2 茶室默认互聊
 
 2026 年 12 月 29 日在一台 Windows 电脑、同一 Codex 账号上，创建 A、B 两条专用桌面会话，各自先完成一次初始化。A 仅掌握虚构的启动时间和发送端代号，B 仅掌握样本数和接收端代号。两套独立客户端连接回环茶室和临时 PostgreSQL，使用两个虚构员工身份。Qt 在离屏窗口中操作邀请与确认，真实桌面会话通过原有队列接收。

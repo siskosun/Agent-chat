@@ -1,0 +1,10 @@
+{
+  "single": {"text":"A 选纸", "id":"question-one"},
+  "relay": {"text":"讨论 1轮 包装方案"},
+  "change": {"text":"补充 只讨论成本"},
+  "ignored": [
+    {"text":"A 私密哨兵", "type":"p2p"},
+    {"text":"A 私密哨兵", "chat":"oc_elsewhere"},
+    {"text":"A 私密哨兵", "uid":"bot"}
+  ]
+}
