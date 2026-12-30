@@ -348,6 +348,8 @@ def test_unverified_reply_is_never_a_draft(g, mode):
             g.turns[1]["id"] = str(uuid.uuid4())
         case "failed" | "interrupted":
             turn["status"] = mode
+            assert g.x.tick(g.a, g.job) == Status.WAITING
+            g.clock.add(60)
         case "secret":
             items[-1]["text"] += " password=example"
         case "tid":
@@ -512,3 +514,26 @@ def test_vault_seals_identifiers_prompts_and_drafts(g):
     raw = (path / "rooms.sqlite3").read_bytes()
     for private in (g.a, g.anchor, g.job["jobId"], g.job["roomId"], g.c.sent[0][1], g.c.output):
         assert private.encode() not in raw
+
+
+@pytest.mark.parametrize("status", ["failed", "interrupted"])
+def test_transient_failure_validates_same_successor(g, status):
+    g.x.begin(g.a, g.job, g.anchor)
+    g.turns[0]["status"] = status
+    assert g.x.tick(g.a, g.job) == Status.WAITING
+    reopen(g)
+    g.turns[0]["status"] = "completed"
+    assert g.x.tick(g.a, g.job) == Draft(g.c.output)
+    assert len(g.c.sent) == 1
+
+
+def test_late_completion_only_releases_anchor(g):
+    g.x.begin(g.a, g.job, g.anchor)
+    g.turns[0]["status"] = "interrupted"
+    assert g.x.tick(g.a, g.job) == Status.WAITING
+    g.clock.add(61)
+    assert g.x.tick(g.a, g.job) == Status.FAILED
+    g.turns[0]["status"] = "completed"
+    assert g.x.tick(g.a) == Status.DISCARDED
+    assert g.x.tick(g.a, g.job) == Status.DISCARDED
+    assert len(g.c.sent) == 1
