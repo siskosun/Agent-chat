@@ -372,6 +372,9 @@ def test_terminal_without_proof_stays_reserved(group, case):
         e.clock.add(241)
     else:
         turn["status"] = case
+        e.poll(2)
+        assert not e.api.results
+        e.clock.add(61)
     e.poll(5)
     e.g.command("unbind")
     e.poll()

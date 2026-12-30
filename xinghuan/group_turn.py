@@ -260,8 +260,8 @@ class GroupTurn:
                 row
                 and row["key"]["tid"] == tid
                 and "draft" not in row
-                and self._result(row) in (Status.DISCARDED, Status.BLOCKED, Status.PAUSED),
-                "仅可核对已废弃、拦截或超时的任务",
+                and self._result(row) in (Status.DISCARDED, Status.BLOCKED, Status.PAUSED, Status.FAILED),
+                "仅可核对已废弃、拦截、失败或超时的任务",
             )
         else:
             key, material = _task(tid, job)
@@ -299,6 +299,15 @@ class GroupTurn:
                     result = _observe(live, turns, discarded)
             except (Problem, KeyError, TypeError, AttributeError, IndexError):
                 result = Status.BLOCKED
+
+            # Desktop snapshots may transiently mark an active queued turn interrupted.
+            # Only the same observed successor can later pass full draft validation.
+            if not discarded and result == Status.FAILED:
+                first = live.setdefault("failure_seen", self.now())
+                if self.now() - first < 60:
+                    result = Status.WAITING
+            elif result != Status.WAITING or turns is not None:
+                live.pop("failure_seen", None)
 
             # Keep the observed turn and any failure even at the deadline. Only a renewed
             # check may publish a late answer or advance the active thread's anchor.
