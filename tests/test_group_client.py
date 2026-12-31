@@ -1382,20 +1382,33 @@ class AgentsAPI:
         "inbox": {"op"},
         "disconnect": {"op"},
         "room_list": {"op", "agentsV2"},
-        "room_agents": {"op", "roomId", "agentsV2"},
+        "room_agents": {"op", "roomId", "agentsV2", "collabV1"},
         "room_agent_bind": {
             "op",
             "roomId",
             "agentsV2",
+            "collabV1",
             "alias",
             "roleText",
             "consent",
             "mode",
             "agentId",
+            "profileId",
+            "topicId",
         },
-        "room_agent_poll": {"op", "roomId", "agentsV2", "agentId"},
+        "room_agent_poll": {"op", "roomId", "agentsV2", "agentId", "collabV1"},
         "room_agent_unbind": {"op", "roomId", "agentsV2", "agentId"},
-        "room_result": {"op", "roomId", "agentsV2", "agentId", "jobId", "revision", "status", "text"},
+        "room_result": {
+            "op",
+            "roomId",
+            "agentsV2",
+            "agentId",
+            "jobId",
+            "revision",
+            "status",
+            "text",
+            "collabV1",
+        },
         "room_bind": {"op", "roomId", "slot", "consent", "mode"},
         "room_unbind": {"op", "roomId"},
         "room_poll": {"op", "roomId"},
@@ -1430,6 +1443,10 @@ class AgentsAPI:
         self.bad_rooms = False
         self.bad_agents = False
         self.counter = 0
+        # B03 collabV1 is negotiated only when this server switch is on and the request asks.
+        self.collab = False
+        self.collab_jobs = set()
+        self.unavailable_topics = set()
 
     def config(self, secret="test"):
         return dict(self.devices[secret])
@@ -1505,31 +1522,61 @@ class AgentsAPI:
                 return {"agentsV2": True, "agents": []}
             if body["roomId"] != self.room["roomId"]:
                 raise Problem("未找到当前邀请，可能已到期")
+            collab = self.collab and body.get("collabV1") is True
             mine = sorted(
                 (a for a in self.agents.values() if a["uid"] == me["uid"]),
                 key=lambda a: (a["position"], a["alias"]),
             )
-            return {
-                "agentsV2": True,
-                "agents": [
-                    {
-                        "agentId": a["agentId"],
-                        "alias": a["alias"],
-                        "roleText": a["roleText"],
-                        "state": a["state"],
-                        "position": a["position"],
-                        "boundHere": a["device"] == me["id"] and not a["legacy"],
-                        "legacy": a["legacy"],
-                        **({"extra": True} if self.bad_agents else {}),
-                    }
-                    for a in mine
-                ],
-            }
+            rows = []
+            for a in mine:
+                row = {
+                    "agentId": a["agentId"],
+                    "alias": a["alias"],
+                    "roleText": a["roleText"],
+                    "state": a["state"],
+                    "position": a["position"],
+                    "boundHere": a["device"] == me["id"] and not a["legacy"],
+                    "legacy": a["legacy"],
+                    **({"extra": True} if self.bad_agents else {}),
+                }
+                if collab:
+                    for topic in a.get("topics") or [None]:
+                        rows.append(
+                            {
+                                **row,
+                                "displayName": a.get("displayName", "我的 Codex"),
+                                "topicId": topic,
+                                "availability": a.get("availability", "online"),
+                                "lastSeenAt": 1900000000000,
+                                **(
+                                    {"profileId": a["profileId"]}
+                                    if a.get("profileId")
+                                    else {}
+                                ),
+                            }
+                        )
+                else:
+                    rows.append(row)
+            out = {"agentsV2": True, "agents": rows}
+            if collab:
+                out["collabV1"] = True
+            return out
         if op == "room_agent_bind":
             if self.bind_error:
                 raise self.bind_error
             room_id, alias, mode = body["roomId"], body["alias"], body["mode"]
             role = body.get("roleText", "")
+            collab = self.collab and body.get("collabV1") is True
+            wants = any(k in body for k in ("collabV1", "topicId", "profileId"))
+            if wants and not collab:
+                raise Problem("协议不匹配")
+            if body.get("profileId") is not None:
+                raise Problem("协议不匹配")
+            topic = body.get("topicId")
+            if "topicId" in body and topic is not None and (
+                type(topic) is not str or len(topic) < 8 or "\x00" in topic
+            ):
+                raise Problem("茶室请求被拒绝")
             if (
                 room_id != self.room["roomId"]
                 or body.get("consent") is not True
@@ -1563,6 +1610,14 @@ class AgentsAPI:
                 self.pause()
             if existing is None and self.room.get("remaining"):
                 raise Problem("邀请已处理或状态有变化，请刷新")
+            if collab and topic is not None:
+                if topic in self.unavailable_topics:
+                    raise Problem("话题不可用")
+                if any(
+                    other is not existing and topic in (other.get("topics") or [])
+                    for other in self.agents.values()
+                ):
+                    raise Problem("话题已绑定其他 Agent")
             if existing is None:
                 new_id = self.new_id()
                 self.agents[new_id] = {
@@ -1576,25 +1631,53 @@ class AgentsAPI:
                     "consent": True,
                     "state": "active",
                     "legacy": False,
+                    "topics": [topic] if topic is not None else [],
+                    "displayName": "虚构星火",
+                    "availability": "online",
                 }
             else:
                 new_id = existing["agentId"]
                 existing.update(
                     device=me["id"], mode=mode, roleText=role.strip(), consent=True, legacy=False
                 )
+                if collab and topic is not None:
+                    existing["topics"] = sorted(set(existing.get("topics") or []) | {topic})
             if self.lose_bind:
                 self.lose_bind = False
                 raise Offline("response lost after commit")
+            if collab:
+                a = self.agents[new_id]
+                return {
+                    "ok": True,
+                    "agentId": new_id,
+                    "agentsV2": True,
+                    "collabV1": True,
+                    "displayName": a.get("displayName", "我的 Codex"),
+                    "topicId": topic if topic is not None else None,
+                    "boundHere": True,
+                    "availability": a.get("availability", "online"),
+                    "lastSeenAt": 1900000000000,
+                }
             return {"ok": True, "agentId": new_id, "agentsV2": True}
         if op == "room_agent_poll":
             a = self.agents.get(body["agentId"])
             if a is None or a["device"] != me["id"] or a["state"] != "active":
                 raise Problem("茶室拒绝了本次操作，请核对人员及设备权限")
-            return {
+            negotiated = self.collab and body.get("collabV1") is True
+            job = deepcopy(self.jobs.get(a["agentId"]))
+            if job is not None:
+                # Negotiated polls only receive collab jobs (request non-null); legacy polls
+                # never see them. Everything else keeps the old job shape without topicId.
+                if (job["jobId"] in self.collab_jobs) != negotiated:
+                    job = None
+            out = {
                 "state": self.room["state"],
                 "revision": self.room["revision"],
-                "job": deepcopy(self.jobs.get(a["agentId"])),
+                "job": job,
             }
+            if negotiated:
+                out["collabV1"] = True
+            return out
         if op == "room_result":
             a = self.agents.get(body["agentId"])
             if a is None or a["device"] != me["id"]:
@@ -1626,7 +1709,7 @@ class AgentsAPI:
         return {"ok": True}
 
 
-def make_job(api, agent, text="检查方案", actor="A", revision=None, **extra):
+def make_job(api, agent, text="检查方案", actor="A", revision=None, collab=False, **extra):
     a = api.agents[agent]
     rev = api.room["revision"] if revision is None else revision
     job = {
@@ -1640,6 +1723,8 @@ def make_job(api, agent, text="检查方案", actor="A", revision=None, **extra)
     }
     job.update(extra)
     api.jobs[agent] = job
+    if collab:
+        api.collab_jobs.add(job["jobId"])
     return job
 
 

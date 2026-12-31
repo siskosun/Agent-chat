@@ -5,6 +5,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -692,8 +693,321 @@ def verify_v2(home):
             assert not svc.worker.is_alive()
 
 
+TOPIC_A = "12345678-1234-4123-a123-123456789ab2"
+TOPIC_B = "12345678-1234-4123-a123-123456789ab3"
+TOPIC_C = "12345678-1234-4123-a123-123456789ab5"
+
+
+class TopicFake(Fake):
+    """Fake Codex with safe titles for any number of desktop threads."""
+
+    def threads(self, search="", cursor=None):
+        rows = [
+            {"id": tid, "title": "专用会话 " + tid[-6:], "updated": int(time.time())}
+            for tid in self.tids
+        ]
+        return {
+            "rows": [r for r in rows if search in r["title"] or search == r["id"]],
+            "cursor": None,
+        }
+
+
+def new_thread(client, base):
+    tid = str(uuid.uuid4())
+    client.tids.append(tid)
+    client.data[tid] = [{"id": str(uuid.uuid4()), "status": "completed", "items": []}]
+    return tid, base + " · 专用会话 " + tid[-6:]
+
+
+def verify_topic(home):
+    """B04 Qt entry: first missing items only, guide to create, detection, return to the
+    same request, ambiguity choice, and offline stop with the request kept."""
+    api = AgentsAPI()
+    api.collab = True
+    vault = Vault(home)
+    vault.device(api.config("test"))
+    vault.close()
+    client = TopicFake()
+    service = Service(home, client, api)
+    win = Main(service, False)
+    try:
+        win.show()
+        wait(lambda: win.tea.groupbtn.isVisible())
+        win.tea.groupbtn.click()
+        page = win.tea.group
+        page.resize(565, 760)
+        page.refresh.click()
+        wait(
+            lambda: (service.last_group or {}).get("protocol") == "v2"
+            and page.v2rooms.count() == 1
+            and not page.state.get("busy")
+        )
+        # 1. First entry shows only the missing controls: binding form yes, mode/events/confirm no.
+        for widget in (
+            page.agents,
+            page.refresh,
+            page.bindinginfo,
+            page.v2form,
+            page.v2role,
+            page.v2pick,
+            page.v2consent,
+            page.v2auto,
+            page.v2bind,
+            page.topicswitch,
+        ):
+            assert widget.isVisible(), widget
+        for widget in (
+            page.modebar,
+            page.modebtn,
+            page.events,
+            page.editor,
+            page.accept,
+            page.cancel,
+            page.unbind,
+            page.topicbox,
+            page.topicpick,
+            page.topicnew,
+        ):
+            assert not widget.isVisible(), widget
+        assert page.topicswitch.text() == "检测话题支持" and page.topicswitch.isEnabled()
+        assert "检测话题支持" in page.topicstate.text()
+
+        # 2. Probe the room: collabV1 is negotiated, then the topic input appears.
+        page.topicswitch.click()
+        wait(
+            lambda: V2_ID in ((service.last_group or {}).get("collabRooms") or [])
+            and page.topicbox.isVisible()
+            and "支持话题绑定" in page.topicstate.text()
+        )
+        assert api.ops("room_agents")[-1] == {
+            "op": "room_agents",
+            "roomId": V2_ID,
+            "agentsV2": True,
+            "collabV1": True,
+        }
+        # 3. Bind a topic without any local session yet; only the binding request has collabV1.
+        page.topicinput.setText(TOPIC_A)
+        page.v2alias.setCurrentText("C")
+        page.v2role.setText("评审")
+        page.v2consent.setChecked(True)
+        outcome = click_message("确认单独绑定", expect="确认单独绑定")
+        page.v2bind.click()
+        wait(
+            lambda: page.agents.count() == 1
+            and (service.last_group or {}).get("collab") is True
+            and not page.state.get("busy")
+            and page.topicnew.isVisible()
+        )
+        assert outcome == [True]
+        agent = next(iter(api.agents))
+        bind_call = api.ops("room_agent_bind")[-1]
+        assert set(bind_call) == {
+            "op",
+            "roomId",
+            "agentsV2",
+            "collabV1",
+            "alias",
+            "roleText",
+            "consent",
+            "mode",
+            "topicId",
+        }
+        assert bind_call["topicId"] == TOPIC_A and "tid" not in bind_call
+        assert api.agents[agent]["topics"] == [TOPIC_A]
+        # Bound but no session: only the topic block is shown; confirm/mode/events are hidden.
+        for widget in (page.modebar, page.modebtn, page.events, page.accept, page.cancel):
+            assert not widget.isVisible(), widget
+        for widget in (page.topicbox, page.topicstate, page.topicpick, page.topicnew, page.topicswitch):
+            assert widget.isVisible(), widget
+        assert "该话题尚无本机会话" in page.topicstate.text() and "新建会话" in page.topicstate.text()
+        assert "实际会话：未选定" in page.status.text()
+        assert page.topiccombo.count() == 1 and "尚未选择会话" in page.topiccombo.currentText()
+        assert not page.topicinput.text()
+
+        # 4. Guide to create: watch starts, a new desktop thread is detected, never auto-bound.
+        page.topicnew.click()
+        wait(lambda: (page.state.get("watch") or {}).get("active") is True)
+        assert "正在等待新的 Codex 会话" in page.topicstate.text()
+        new_a, _ = new_thread(client, "虚构项目")
+        wait(
+            lambda: any(
+                s["tid"] == new_a for s in (page.state.get("watch") or {}).get("seen") or []
+            )
+            and "检测到新会话" in page.topicstate.text()
+        )
+        assert "不会自动绑定" in page.topicstate.text()
+        assert (service.last_group.get("session") or {}).get("tid") is None
+        assert any("检测到的新会话" in page.topiccombo.itemText(i) for i in range(page.topiccombo.count()))
+        pick_new = next(
+            i
+            for i in range(page.topiccombo.count())
+            if page.topiccombo.itemData(i).get("kind") == "new"
+        )
+        page.topiccombo.setCurrentIndex(pick_new)
+        assert page.topicswitch.text() == "确认使用"
+        page.v2consent.setChecked(True)
+        page.topicswitch.click()
+        wait(
+            lambda: (service.last_group.get("session") or {}).get("tid") == new_a
+            and page.state.get("phase") is None
+            and page.events.isVisible()
+        )
+        # The chosen session is now the topic's record; its title arrives with the first round.
+        assert [t["tid"] for t in page.state.get("topics") or []] == [new_a]
+        assert "实际会话：" in page.status.text() and "未选定" not in page.status.text()
+        assert "实际会话：" in page.topicstate.text() and "尚无本机会话" not in page.topicstate.text()
+        assert "不会自动绑定" not in page.topicstate.text()
+        short_a = "专用会话 " + new_a[-6:]
+
+        # 5. The original request returns at confirm on the same actual session and can be queued.
+        job = make_job(api, agent, text="首轮问题", collab=True)
+        wait(
+            lambda: page.state.get("phase") == "confirm"
+            and page.jid == job["jobId"]
+            and page.accept.isVisible()
+            and page.accept.isEnabled()
+            and short_a in page.status.text()
+            and short_a in page.modeinfo.text()
+            and short_a in page.topicstate.text()
+        )
+        assert (service.last_group.get("topic") or {}).get("status") == "unique"
+        assert page.modebar.isVisible() and page.events.isVisible() and page.modebtn.isEnabled()
+        assert "首轮问题" in page.events.toPlainText()
+        assert not page.editor.isVisible() and not client.sent
+        page.cancel.click()
+        wait(
+            lambda: api.results(agent=agent)
+            and api.results(agent=agent)[-1]["status"] == "declined"
+            and page.state.get("phase") is None
+        )
+
+        # 6. Add two more topics and sessions, then an ambiguous job lists candidates.
+        for topic_id in (TOPIC_B, TOPIC_C):
+            page.topicinput.setText(topic_id)
+            page.v2alias.setCurrentText("C")
+            page.v2role.setText("评审")
+            page.v2consent.setChecked(True)
+            outcome = click_message("确认单独绑定", expect="确认单独绑定")
+            page.v2bind.click()
+            wait(
+                lambda t=topic_id: t in ((service.last_group or {}).get("topicIds") or [])
+                and not page.state.get("busy")
+            )
+            assert outcome == [True]
+        assert api.agents[agent]["topics"] == sorted([TOPIC_A, TOPIC_B, TOPIC_C])
+        new_b, _ = new_thread(client, "虚构项目")
+        wait(lambda: any(s["tid"] == new_b for s in (page.state.get("watch") or {}).get("seen") or []))
+        pick_b = next(
+            i
+            for i in range(page.topiccombo.count())
+            if page.topiccombo.itemData(i).get("kind") == "new"
+            and page.topiccombo.itemData(i).get("tid") == new_b
+        )
+        page.topiccombo.setCurrentIndex(pick_b)
+        page.v2consent.setChecked(True)
+        page.topicswitch.click()
+        wait(
+            lambda: any(
+                t["topicId"] == TOPIC_B and t["tid"] == new_b
+                for t in (page.state.get("topics") or [])
+            )
+            and not page.state.get("busy")
+        )
+        new_c, _ = new_thread(client, "虚构项目")
+        wait(lambda: any(s["tid"] == new_c for s in (page.state.get("watch") or {}).get("seen") or []))
+        pick_c = next(
+            i
+            for i in range(page.topiccombo.count())
+            if page.topiccombo.itemData(i).get("kind") == "new"
+            and page.topiccombo.itemData(i).get("tid") == new_c
+        )
+        page.topiccombo.setCurrentIndex(pick_c)
+        page.v2consent.setChecked(True)
+        page.topicswitch.click()
+        wait(
+            lambda: any(
+                t["topicId"] == TOPIC_C and t["tid"] == new_c
+                for t in (page.state.get("topics") or [])
+            )
+            and not page.state.get("busy")
+        )
+        job2 = make_job(api, agent, text="三题歧义", collab=True)
+        wait(
+            lambda: page.jid == job2["jobId"]
+            and (page.state.get("topic") or {}).get("status") == "ambiguous"
+        )
+        assert not page.accept.isEnabled() and not page.modebar.isVisible()
+        assert "关联多个话题会话" in page.topicstate.text()
+        assert all("候选话题" in page.topiccombo.itemText(i) for i in range(page.topiccombo.count()))
+        assert page.topiccombo.count() == 3
+        assert page.topicswitch.text() == "使用所选话题" and page.topicswitch.isEnabled()
+        pick_topic = next(
+            i
+            for i in range(page.topiccombo.count())
+            if page.topiccombo.itemData(i).get("topicId") == TOPIC_B
+            and page.topiccombo.itemData(i).get("kind") == "candidate"
+        )
+        page.topiccombo.setCurrentIndex(pick_topic)
+        page.topicswitch.click()
+        wait(
+            lambda: page.jid == job2["jobId"]
+            and page.state.get("phase") == "confirm"
+            and (page.state.get("session") or {}).get("tid") == new_b
+            and page.accept.isVisible()
+            and page.accept.isEnabled()
+        )
+        title_b = "专用会话 " + new_b[-6:]
+        assert title_b in page.status.text() and title_b in page.modeinfo.text()
+        assert not client.sent
+
+        # 7. Offline: confirm and auto are disabled with the request kept; nothing is sent.
+        api.agents[agent]["availability"] = "offline"
+        service.ask("group_topic_probe", lambda result, error: None, roomId=V2_ID)
+        wait(
+            lambda: (page.state.get("gated") is True)
+            and page.state.get("availability") == "offline"
+            and not page.state.get("busy")
+        )
+        assert page.accept.isVisible() and not page.accept.isEnabled()
+        assert page.modebar.isVisible() and not page.modebtn.isEnabled()
+        assert not page.topicnew.isEnabled() and not page.topicpick.isEnabled()
+        assert "本机已离线，已停止新生成，请求已保留" in page.status.text()
+        assert "请求已保留" in page.topicstate.text()
+        assert "本机已离线" in page.bindinginfo.text()
+        assert "本机已离线" in page.agents.currentText()
+        assert "离线" in "".join(page.agents.itemText(i) for i in range(page.agents.count()))
+        assert not client.sent and page.state.get("phase") == "confirm"
+        assert page.jid == job2["jobId"]
+        # Everything still fits at the default width.
+        assert_inside(
+            page,
+            [
+                page.bindinginfo,
+                page.topicbox,
+                page.topicstate,
+                page.topicpick,
+                page.topicnew,
+                page.topicswitch,
+                page.modeinfo,
+                page.modebtn,
+                page.status,
+                page.events,
+                page.unbind,
+                page.cancel,
+                page.accept,
+            ],
+        )
+        print("PASS topic first-entry layout, probe, topic bind, guide-new, watch detect, confirm use")
+        print("PASS topic request returns, ambiguity candidates, offline gate keeps request, bounds")
+    finally:
+        win.shutdown()
+        service.worker.join(8)
+        assert not service.worker.is_alive()
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         verify(Path(tmp))
         verify_offline(Path(tmp) / "offline")
         verify_v2(Path(tmp) / "v2")
+        verify_topic(Path(tmp) / "topic")

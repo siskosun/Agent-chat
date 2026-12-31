@@ -10,14 +10,99 @@ from .common import Offline, Problem, check, safe_text, valid_id
 from .core import WAIT_LIMIT
 from .group_turn import Draft, GroupTurn, Reason, Status, role_text, validate_job
 from .tea import Disconnected
+from .topic_binding import (
+    AVAILABILITY,
+    TopicBook,
+    aggregate_availability,
+    detect_new_threads,
+    gate_message,
+    short_topic,
+)
 
 CLAIM_LIMIT = 300  # M08 starts the lease on the first room_poll, not on begin.
 POLL_INTERVAL = 3  # Idle poll spacing; each agentsV2 binding is polled on its own schedule.
+WATCH_INTERVAL = 3  # New-session detection is throttled and read-only.
+AVAIL_INTERVAL = 15  # Collab bindings re-read availability at a quiet pace.
 ALIASES = ("A", "B", "C", "D", "E", "F")
 V2_ROOM_KEYS = frozenset({"roomId", "label", "state", "revision", "expiresAtMs"})
 V2_AGENT_KEYS = frozenset(
     {"agentId", "alias", "roleText", "state", "position", "boundHere", "legacy"}
 )
+TOPIC_OPS = ("topic_probe", "topic_bind", "topic_use", "topic_watch")
+COLLAB_ROW_KEYS = V2_AGENT_KEYS | {"displayName", "topicId", "availability", "lastSeenAt"}
+COLLAB_BIND_KEYS = frozenset(
+    {
+        "ok",
+        "agentId",
+        "agentsV2",
+        "collabV1",
+        "displayName",
+        "topicId",
+        "boundHere",
+        "availability",
+        "lastSeenAt",
+    }
+)
+NO_PROFILE = frozenset({"profileId"})
+
+
+def _valid_display(value):
+    return type(value) is str and 0 < len(value) <= 80
+
+
+def parse_agent_row(a):
+    """Strict halo B03 expanded agent row; profileId is tolerated and ignored."""
+    check(
+        isinstance(a, dict)
+        and COLLAB_ROW_KEYS <= set(a) <= COLLAB_ROW_KEYS | NO_PROFILE
+        and valid_id(a["agentId"])
+        and a["alias"] in ALIASES
+        and type(a["roleText"]) is str
+        and isinstance(a["state"], str)
+        and type(a["position"]) is int
+        and type(a["boundHere"]) is bool
+        and type(a["legacy"]) is bool
+        and _valid_display(a["displayName"])
+        and (a["topicId"] is None or valid_id(a["topicId"]))
+        and a["availability"] in AVAILABILITY
+        and (a["lastSeenAt"] is None or type(a["lastSeenAt"]) is int),
+        "房间格式错误",
+    )
+    check(
+        "profileId" not in a or a["profileId"] is None or _valid_display(a["profileId"]),
+        "房间格式错误",
+    )
+    return {k: a[k] for k in (*sorted(V2_AGENT_KEYS), "displayName", "topicId", "availability", "lastSeenAt")}
+
+
+def parse_bind(data, topic_id):
+    """Strict halo B03 bind response for the topic that was requested."""
+    check(
+        isinstance(data, dict)
+        and COLLAB_BIND_KEYS <= set(data) <= COLLAB_BIND_KEYS | NO_PROFILE
+        and data["ok"] is True
+        and data["agentsV2"] is True
+        and data["collabV1"] is True
+        and valid_id(data["agentId"])
+        and _valid_display(data["displayName"])
+        and data["topicId"] == topic_id
+        and (topic_id is None or valid_id(topic_id))
+        and data["boundHere"] is True
+        and data["availability"] in AVAILABILITY
+        and (data["lastSeenAt"] is None or type(data["lastSeenAt"]) is int),
+        "绑定响应无效",
+    )
+    check(
+        "profileId" not in data or data["profileId"] is None or _valid_display(data["profileId"]),
+        "绑定响应无效",
+    )
+    return {
+        "agentId": data["agentId"],
+        "displayName": data["displayName"],
+        "topicId": data["topicId"],
+        "availability": data["availability"],
+        "lastSeenAt": data["lastSeenAt"],
+    }
 
 
 def v2_rooms(rooms):
@@ -42,6 +127,10 @@ def reserved(store, tid, client=None):
     # including local stops that still wait for the server and pending reservations.
     agents = store.group_state("agents", "bindings") or {}
     if any(isinstance(b, dict) and b.get("tid") == tid for b in agents.values()):
+        return True
+    # A confirmed per-topic local session (or a pending topic reservation) occupies its thread
+    # for every entry: V1 bind, V2 bind, another topic and the thread picker.
+    if store.group_state("thread_topic", tid):
         return True
     owner = store.group_state("thread", tid)
     if not owner or "end" in store.group_state("job", owner):
@@ -281,6 +370,7 @@ class GroupClient:
     def command(self, op, **args):
         if self.protocol == "v2":
             return self.v2.command(op, **args)
+        check(op not in TOPIC_OPS, "请先刷新房间")
         b = self.binding
         if op in ("mode", "bind", "unbind"):
             self.notice = ""
@@ -717,6 +807,10 @@ class AgentsClient:
         self.message = ""
         self.notice = ""
         self.retry = self.due = 0
+        self.book = TopicBook(self.store, self.now)
+        self.collab = set()  # rooms confirmed to echo collabV1 in this process
+        self.watch = None  # in-memory new-session detection; never resumed after a restart
+        self.checked = {}  # roomId -> next availability refresh (memory only)
         self.restore()
 
     def restore(self):
@@ -724,6 +818,14 @@ class AgentsClient:
         for b in self.bindings.values():
             b.pop("switch", None)
             b.pop("action", None)
+            # Presentation and per-round resolution are rebuilt from Vault records on the next poll.
+            for key in ("topic", "use", "gated", "runTid", "runTopic", "runTitle", "runJob"):
+                b.pop(key, None)
+            add = b.get("topicAdd")
+            if isinstance(add, dict) and add.get("sent") and not add.get("unreplied"):
+                # The answer was never consumed before the restart: converge through room_agents.
+                add["unreplied"] = True
+                self._save()
             if (
                 b.get("phase") == "sending"
                 and (b.get("result") or {}).get("status") == "ok"
@@ -749,9 +851,13 @@ class AgentsClient:
         if self.bindings:
             for b in self.bindings.values():
                 self._invalidate(b)
+            with self.store.group_write():
+                for b in self.bindings.values():
+                    self._forget_topic(b)
+                self.store.group_state("agents", "bindings", {})
             self.bindings = {}
-            self._save()
         self.queue = []
+        self.watch = None
         self.pending = None
         self.selected = None
         self.notes = {}
@@ -761,9 +867,57 @@ class AgentsClient:
         self.notice = ""
         self.retry = self.due = 0
 
+    # Fields kept in memory only: rebuilt from Vault records or purely presentational.
+    LOCAL = ("topic", "use", "gated", "runTid", "runTopic", "runTitle", "runJob")
+
+    def _state(self):
+        return {
+            k: {kk: vv for kk, vv in b.items() if kk not in self.LOCAL}
+            for k, b in self.bindings.items()
+        }
+
     def _save(self):
         with self.store.group_write():
-            self.store.group_state("agents", "bindings", self.bindings)
+            self.store.group_state("agents", "bindings", self._state())
+            self._sync_anchors()
+
+    def _sync_anchors(self):
+        """Keep each active topic's record anchor equal to the binding anchor in the same commit."""
+        for b in self.bindings.values():
+            if (
+                b.get("collab")
+                and b.get("identity")
+                and b.get("agentId")
+                and b.get("runTopic")
+                and b.get("anchor")
+            ):
+                self.book.set_anchor_unlocked(
+                    b["identity"], b["roomId"], b["agentId"], b["runTopic"], b["anchor"]
+                )
+
+    def _forget_topic(self, b, records=True):
+        """Inside a transaction: drop pending claims, reservations and topic records of a binding."""
+        claim = b.pop("claim", None)
+        if claim:
+            self.book.drop_claim_unlocked(claim)
+            if b.get("tid"):
+                # A new topic bind reserved the thread under its pending key until finalize.
+                self.book.release_owner_unlocked(b["tid"], claim)
+        add = b.pop("topicAdd", None)
+        if isinstance(add, dict):
+            self.book.drop_claim_unlocked(add.get("claim"))
+            ident = b.get("identity")
+            if add.get("tid") and ident and b.get("agentId"):
+                self.book.release_owner_unlocked(
+                    add["tid"], [*ident, b["roomId"], b["agentId"], add.get("topicId")]
+                )
+        if records and b.get("collab") and b.get("identity") and b.get("agentId"):
+            self.book.drop_agent_unlocked(b["identity"], b["roomId"], b["agentId"])
+
+    def _save_forget(self, b):
+        with self.store.group_write():
+            self._forget_topic(b)
+            self.store.group_state("agents", "bindings", self._state())
 
     def _turn(self, b):
         return GroupTurn(self.store, self.g.engine.client, self.g.now, scope=b.get("agentId"))
@@ -802,6 +956,9 @@ class AgentsClient:
                 b["phase"] == "sending" and self.store.group_state("job", job["jobId"])
             ):
                 b.setdefault("retiring", {"jobId": job["jobId"], "revision": job["revision"]})
+                if b.get("collab") and b.get("runTid"):
+                    # The retiring job ran on this round's actual session, not on b["tid"].
+                    b["retiring"]["tid"] = b["runTid"]
             self._turn(b).discard(b["roomId"], job["revision"], b.get("agentId"))
         for key in ("job", "phase", "draft", "result", "attempted", "deadline"):
             b.pop(key, None)
@@ -818,7 +975,7 @@ class AgentsClient:
         self.queue = [q for q in self.queue if q.get("key") != key]
         if message:
             self.message = message
-        self._save()
+        self._save_forget(b)
 
     def _close_result(self, b):
         b["done"] = b["job"]["jobId"]
@@ -829,7 +986,7 @@ class AgentsClient:
 
     def _reconcile(self, b):
         old = b["retiring"]
-        tid, rid, jid = b["tid"], b["roomId"], old["jobId"]
+        tid, rid, jid = old.get("tid") or b["tid"], b["roomId"], old["jobId"]
         expected = {
             "tid": tid,
             "roomId": rid,
@@ -878,15 +1035,53 @@ class AgentsClient:
         del b["retiring"]
         return Status.DISCARDED
 
+    def _gated(self, b):
+        return bool(b.get("collab")) and (
+            b.get("availability") != "online" or bool(b.get("gated"))
+        )
+
+    def _round_tid(self, b):
+        """Non-collab bindings always use b["tid"]; collab bindings use this round's session."""
+        if b.get("collab"):
+            return b.get("runTid")
+        return b.get("tid")
+
+    def _align_fence(self, b, tid, job):
+        """GroupTurn fences by room + agent, but a topic round may move between threads.
+
+        Point the fence's previous-job marker at the terminal job that owns this round's
+        thread (or clear it for a fresh thread) before begin, so anchor and owner checks run
+        against this topic's own last round. Job rows and thread records are never rewritten.
+        """
+        fence = f"{b['roomId']}/{b['agentId']}"
+        with self.store.group_write():
+            room = self.store.group_state("room", fence)
+            owner_job = self.store.group_state("thread", tid)
+            current = room.get("job") if room else None
+            if owner_job == current:
+                return
+            if owner_job:
+                row = self.store.group_state("job", owner_job)
+                if not row or "end" not in row or owner_job == job["jobId"]:
+                    return
+                updated = dict(room or {"discarded": -1}, job=owner_job)
+            else:
+                if not room or "job" not in room:
+                    return
+                updated = dict(room)
+                updated.pop("job")
+            self.store.group_state("room", fence, updated)
+
     def _automatic(self, b, job):
-        return bool(b.get("auto")) and job["jobId"] != b.get("auto_fence")
+        return bool(b.get("auto")) and job["jobId"] != b.get("auto_fence") and not self._gated(b)
 
     def _finish(self, b, status, text=None):
         result = {k: b["job"][k] for k in ("roomId", "jobId", "revision")}
         if status == "ok":
             try:
                 text = safe_text(text)
-                check(b["tid"].lower() not in text.lower(), "包含会话编号")
+                token = (b.get("runTid") if b.get("collab") else b.get("tid")) or b["tid"]
+                check(token.lower() not in text.lower(), "包含会话编号")
                 result["text"] = text
             except Problem:
                 self.g.turn.reasons.append(Reason.SAFETY)
@@ -909,7 +1104,11 @@ class AgentsClient:
         if any(not q.get("quiet") for q in self.queue):
             return True
         return any(
-            b.get("switch") or b.get("action") or (b.get("pending") and not b.get("sent"))
+            b.get("switch")
+            or b.get("action")
+            or b.get("use")
+            or b.get("topicAdd")
+            or (b.get("pending") and not b.get("sent"))
             for b in self.bindings.values()
         )
 
@@ -930,7 +1129,30 @@ class AgentsClient:
             "consent": True,
             "mode": b.get("mode", "review"),
         }
+        if b.get("collab"):
+            fields["collabV1"] = True
+            if b.get("topicId"):
+                fields["topicId"] = b["topicId"]
         ctx = {"key": b["key"], "kind": "bind", "quiet": False}
+        self._submit("room_agent_bind", fields, ctx)
+
+    def _send_topicadd(self, b):
+        add = b["topicAdd"]
+        add["sent"] = True
+        add.pop("unreplied", None)
+        self._save()
+        fields = {
+            "roomId": b["roomId"],
+            "agentsV2": True,
+            "collabV1": True,
+            "agentId": b["agentId"],
+            "alias": b["alias"],
+            "roleText": b.get("roleText", ""),
+            "consent": True,
+            "mode": b.get("mode", "review"),
+            "topicId": add["topicId"],
+        }
+        ctx = {"key": b["key"], "kind": "topicadd", "agentId": b["agentId"], "quiet": False}
         self._submit("room_agent_bind", fields, ctx)
 
     def _send_switch(self, b):
@@ -945,6 +1167,8 @@ class AgentsClient:
             "consent": True,
             "mode": mode,
         }
+        if b.get("collab"):
+            fields["collabV1"] = True
         ctx = {"key": b["key"], "kind": "mode", "mode": mode, "agentId": b["agentId"], "quiet": False}
         self._submit("room_agent_bind", fields, ctx)
 
@@ -957,6 +1181,9 @@ class AgentsClient:
         decision = b.pop("action", None)
         b["due"] = self.now() + POLL_INTERVAL
         fields = {"roomId": b["roomId"], "agentsV2": True, "agentId": b["agentId"]}
+        if b.get("collab"):
+            # Negotiated polls only receive collab jobs; never send this for old bindings.
+            fields["collabV1"] = True
         ctx = {
             "key": b["key"],
             "kind": "poll",
@@ -976,6 +1203,8 @@ class AgentsClient:
             "revision": r["revision"],
             "status": r["status"],
         }
+        if b.get("collab"):
+            fields["collabV1"] = True
         if r["status"] == "ok":
             fields["text"] = r.get("text", "")
         ctx = {"key": b["key"], "kind": "result", "agentId": b["agentId"], "jobId": r["jobId"], "quiet": False}
@@ -990,6 +1219,15 @@ class AgentsClient:
         for b in list(self.bindings.values()):
             if self.now() * 1000 >= b.get("expiresAtMs", 0):
                 self._drop(b, "房间已到期")
+        if self.watch and self.now() >= self.watch.get("next", 0):
+            self.watch["next"] = self.now() + WATCH_INTERVAL
+            self._scan_new()
+        # Collab bindings re-read availability on a quiet pace so a reconnect shows rechecking
+        # and a revocation shows revoked without blocking any operation.
+        for room_id in sorted({b["roomId"] for b in self.bindings.values() if b.get("collab")}):
+            if self.now() >= self.checked.get(room_id, 0):
+                self.checked[room_id] = self.now() + AVAIL_INTERVAL
+                self._check_agents(room_id)
         if self.pending:
             self._consume()
             return
@@ -999,16 +1237,24 @@ class AgentsClient:
             item = self.queue.pop(0)
             if item["kind"] == "list":
                 self._submit("room_list", {"agentsV2": True}, {"kind": "list", "quiet": False})
-            else:
+            elif item["kind"] == "probe":
                 self._submit(
                     "room_agents",
-                    {"roomId": item["roomId"], "agentsV2": True},
-                    {
-                        "kind": "agents",
-                        "roomId": item["roomId"],
-                        "quiet": bool(item.get("quiet")),
-                    },
+                    {"roomId": item["roomId"], "agentsV2": True, "collabV1": True},
+                    {"kind": "probe", "roomId": item["roomId"], "quiet": False},
                 )
+            else:
+                fields = {"roomId": item["roomId"], "agentsV2": True}
+                if self._is_collab(item["roomId"]):
+                    fields["collabV1"] = True
+                ctx = {
+                    "kind": "agents",
+                    "roomId": item["roomId"],
+                    "quiet": bool(item.get("quiet")),
+                }
+                if item.get("fresh"):
+                    ctx["fresh"] = True
+                self._submit("room_agents", fields, ctx)
             return
         for b in list(self.bindings.values()):
             if not self._at(b):
@@ -1042,6 +1288,16 @@ class AgentsClient:
             if b.get("switch") and b.get("agentId"):
                 self._send_switch(b)
                 return
+            if b.get("topicAdd"):
+                add = b["topicAdd"]
+                if not b.get("agentId"):
+                    continue
+                if not add.get("sent"):
+                    self._send_topicadd(b)
+                    return
+                if add.get("unreplied"):
+                    self._check_agents(b["roomId"])
+                continue
             if b.get("result") and not g.stopped() and b.get("agentId"):
                 job = b.get("job")
                 if (job is not None and job["jobId"] == b["result"]["jobId"]) or (
@@ -1095,6 +1351,16 @@ class AgentsClient:
                     self._save()
                     self._check_agents(b["roomId"])
                 self.message = "网络异常，稍后重试"
+            elif kind == "topicadd":
+                b = self.bindings.get(ctx["key"])
+                if b is not None and isinstance(b.get("topicAdd"), dict):
+                    # The request may or may not have reached the server: converge through room_agents.
+                    b["topicAdd"]["unreplied"] = True
+                    self._save()
+                    self._check_agents(b["roomId"])
+                self.message = "网络异常，稍后重试"
+            elif kind == "probe":
+                self.message = "网络异常，请重试检测话题支持"
             elif kind == "agents":
                 room_id = ctx.get("roomId")
                 if any(
@@ -1105,6 +1371,11 @@ class AgentsClient:
                     for b in self.bindings.values()
                 ):
                     self._check_agents(room_id)
+                if ctx.get("fresh"):
+                    for b in self.bindings.values():
+                        if b.get("roomId") == room_id and b.get("use"):
+                            b.pop("use", None)
+                            self._note(b["key"], message="网络异常，请重试更换会话")
                 self.message = "网络异常，稍后重试"
             else:
                 self.message = "网络异常，稍后重试"
@@ -1122,8 +1393,25 @@ class AgentsClient:
                 self.bindings.pop(b["key"], None)
                 if self.selected == b["key"]:
                     self.selected = None
-                self._save()
-            self.message = "服务器拒绝绑定，请刷新后核对别名、是否超过上限或讨论进行中"
+                self._save_forget(b)
+            self.message = (
+                "服务器拒绝绑定，请刷新后核对别名、是否超过上限或讨论进行中"
+                + (f"（{reason}）" if reason else "")
+            )
+        elif kind == "topicadd":
+            if b is not None and isinstance(b.get("topicAdd"), dict):
+                with self.store.group_write():
+                    self._forget_topic(b, records=False)
+                    self.store.group_state("agents", "bindings", self._state())
+                self._note(
+                    b["key"],
+                    message=reason or "服务器拒绝话题绑定，请核对话题是否可用",
+                    notice="",
+                )
+        elif kind == "probe":
+            self.message = "服务器未接受话题检测，请核对房间权限或服务器版本" + (
+                f"（{reason}）" if reason else ""
+            )
         elif kind == "mode":
             if b is not None and not b.get("stop"):
                 b["switch"] = None
@@ -1151,6 +1439,11 @@ class AgentsClient:
                             b, "已在本机解绑" if b.get("stop") else "绑定未完成，请重新绑定"
                         )
                         released = True
+                if ctx.get("fresh"):
+                    for b in self.bindings.values():
+                        if b.get("roomId") == ctx.get("roomId") and b.get("use"):
+                            b.pop("use", None)
+                            self._note(b["key"], message=reason or "设备不可用，已停止更换会话")
             if not released:
                 self.message = reason or "房间不可用，请刷新并核对权限或服务器版本"
         elif kind == "unbind":
@@ -1185,7 +1478,7 @@ class AgentsClient:
         self.queue = [q for q in self.queue if q.get("key") != key]
         if message:
             self.message = message
-        self._save()
+        self._save_forget(b)
 
     def _receive(self, op, ctx, data, started):
         kind = ctx.get("kind")
@@ -1193,8 +1486,12 @@ class AgentsClient:
             self._handle_list(data)
         elif kind == "agents":
             self._handle_agents(data, ctx)
+        elif kind == "probe":
+            self._handle_probe(data, ctx)
         elif kind == "bind":
             self._handle_bind(data, ctx)
+        elif kind == "topicadd":
+            self._handle_topicadd(data, ctx)
         elif kind == "mode":
             self._handle_mode(data, ctx)
         elif kind == "poll":
@@ -1224,6 +1521,9 @@ class AgentsClient:
             "房间格式错误",
         )
         room_id = ctx["roomId"]
+        if data.get("collabV1") is True:
+            self._handle_collab_rows(data, room_id)
+            return
         agents = []
         for a in data["agents"]:
             check(
@@ -1253,6 +1553,7 @@ class AgentsClient:
                         and a["boundHere"]
                         and not a["legacy"]
                         and a["agentId"] not in self.bindings
+                        and not b.get("collab")
                     ),
                     None,
                 )
@@ -1275,25 +1576,247 @@ class AgentsClient:
                 self._drop(b, "服务器上已无此 Agent，本机绑定已移除")
             else:
                 b["server"] = a
+        # A collab binding answered with the old shape is unknown availability: fail closed,
+        # keep every local record and stop new generation.
+        for b in self.bindings.values():
+            if (
+                b["roomId"] == room_id
+                and b.get("collab")
+                and not b.get("pending")
+                and (b.get("availability") is not None or not b.get("gated"))
+            ):
+                b["availability"] = None
+                self._apply_availability(b)
         self._save()
+        self._finish_fresh(room_id)
+
+    def _handle_collab_rows(self, data, room_id):
+        rows = [parse_agent_row(a) for a in data["agents"]]
+        self.server[room_id] = rows
+        by_agent = {}
+        for row in rows:
+            by_agent.setdefault(row["agentId"], []).append(row)
+        for b in list(self.bindings.values()):
+            if b["roomId"] != room_id:
+                continue
+            if b.get("pending") and b.get("sent") and not b.get("agentId"):
+                match = next(
+                    (
+                        row
+                        for row in rows
+                        if row["alias"] == b["alias"]
+                        and row["boundHere"]
+                        and not row["legacy"]
+                        and row["agentId"] not in self.bindings
+                        and (
+                            not b.get("collab")
+                            or row["topicId"] == b.get("topicId")
+                        )
+                    ),
+                    None,
+                )
+                if match is not None:
+                    self._adopt(b, match)
+                elif b.get("stop"):
+                    self._remove(b, "已在本机解绑")
+                else:
+                    b["sent"] = False
+                    b.pop("unreplied", None)
+                    self._note(b["key"], message="上次绑定未确认，正在重试", notice="")
+        for b in list(self.bindings.values()):
+            if b["roomId"] != room_id or b.get("pending") or not b.get("agentId"):
+                continue
+            mine = by_agent.get(b["agentId"])
+            if mine is None:
+                self._drop(b, "服务器上已无此 Agent，本机绑定已移除")
+                continue
+            b["server"] = mine[0]
+            if b.get("collab"):
+                self._apply_rows(b, mine)
+        self._save()
+        self._finish_fresh(room_id)
+
+    def _apply_rows(self, b, rows):
+        """Apply negotiated rows for one collab binding, including lost topic-add receipts."""
+        b["rows"] = [dict(r) for r in rows]
+        b["topicIds"] = sorted({r["topicId"] for r in rows if r.get("topicId")})
+        b["displayName"] = rows[0].get("displayName", b.get("displayName"))
+        b["availability"] = aggregate_availability(rows)
+        b.pop("topic", None)
+        add = b.get("topicAdd")
+        if isinstance(add, dict) and add.get("unreplied"):
+            with self.store.group_write():
+                self.book.drop_claim_unlocked(add.get("claim"))
+                if add["topicId"] in b["topicIds"]:
+                    if add.get("tid") and b.get("identity"):
+                        self.book.put_unlocked(
+                            b["identity"],
+                            b["roomId"],
+                            b["agentId"],
+                            add["topicId"],
+                            add["tid"],
+                            add["anchor"],
+                            b.get("expiresAtMs", 0),
+                        )
+                    self._note(b["key"], message="话题绑定已确认", notice="")
+                elif add.get("tid") and b.get("identity"):
+                    self.book.release_owner_unlocked(
+                        add["tid"], [*b["identity"], b["roomId"], b["agentId"], add["topicId"]]
+                    )
+                    self._note(b["key"], message="话题绑定未完成，请重试", notice="")
+                b.pop("topicAdd", None)
+                self.store.group_state("agents", "bindings", self._state())
+        self._apply_availability(b)
+
+    def _apply_availability(self, b):
+        availability = b.get("availability")
+        if availability == "online" and not b.get("gated"):
+            return
+        if availability == "online":
+            b.pop("gated", None)
+            self._note(b["key"], message="设备已在线，请求可继续确认", notice="")
+            return
+        # Stop new generation and clear the one-time auto consent; keep the pending request.
+        b["auto"] = False
+        b["auto_fence"] = None
+        b["gated"] = availability or "unknown"
+        self._note(b["key"], message=gate_message(availability), notice="")
+
+    def _finish_fresh(self, room_id):
+        for b in list(self.bindings.values()):
+            if b["roomId"] == room_id and b.get("use"):
+                self._apply_use(b)
+
+    def _apply_use(self, b):
+        use = b.pop("use")
+        if b.get("availability") != "online":
+            self._note(b["key"], message=gate_message(b.get("availability")), notice="")
+            return
+        with self.store.group_write():
+            self.book.rebind_unlocked(
+                b["identity"],
+                b["roomId"],
+                b["agentId"],
+                use["topicId"],
+                use["tid"],
+                use["anchor"],
+                b.get("expiresAtMs", 0),
+            )
+            if use.get("jobId"):
+                self.book.clear_choice_unlocked(use["jobId"])
+            for key in ("topic", "runTid", "runTopic", "runTitle", "runJob"):
+                b.pop(key, None)
+            self.store.group_state("agents", "bindings", self._state())
+        b["due"] = 0
+        self._note(b["key"], message="已改用所选会话，请回到原请求确认", notice="")
+
+    def _handle_topicadd(self, data, ctx):
+        b = self.bindings.get(ctx["key"])
+        if b is None or not isinstance(b.get("topicAdd"), dict) or b.get("stop"):
+            return
+        add = b["topicAdd"]
+        row = parse_bind(data, add["topicId"])
+        check(row["agentId"] == b["agentId"], "绑定响应无效")
+        with self.store.group_write():
+            self.book.drop_claim_unlocked(add.get("claim"))
+            if add.get("tid") and b.get("identity"):
+                self.book.put_unlocked(
+                    b["identity"],
+                    b["roomId"],
+                    b["agentId"],
+                    add["topicId"],
+                    add["tid"],
+                    add["anchor"],
+                    b.get("expiresAtMs", 0),
+                )
+            b["rows"] = [r for r in (b.get("rows") or []) if r.get("topicId") != row["topicId"]] + [row]
+            b["topicIds"] = sorted({r["topicId"] for r in b["rows"] if r.get("topicId")})
+            b["displayName"] = row["displayName"]
+            b["availability"] = aggregate_availability(b["rows"]) or row["availability"]
+            b.pop("topicAdd", None)
+            b.pop("topic", None)
+            b["due"] = 0
+            self.store.group_state("agents", "bindings", self._state())
+        self._apply_availability(b)
+        self._note(b["key"], message="已绑定话题，请选择或新建该话题的本机会话", notice="")
+
+    def _handle_probe(self, data, ctx):
+        check(
+            isinstance(data, dict) and data.get("agentsV2") is True and isinstance(data.get("agents"), list),
+            "房间格式错误",
+        )
+        room_id = ctx["roomId"]
+        if data.get("collabV1") is True:
+            rows = [parse_agent_row(a) for a in data["agents"]]
+            self.server[room_id] = rows
+            self.collab.add(room_id)
+            self.message = "该房间支持话题绑定，请粘贴话题编号并选择或新建本机会话"
+            self.notice = ""
+            if any(b["roomId"] == room_id and b.get("agentId") for b in self.bindings.values()):
+                self._handle_collab_rows({"agentsV2": True, "collabV1": True, "agents": data["agents"]}, room_id)
+                # The binding's own note (availability gate, waiting) is the live status.
+                self.message = ""
+            return
+        # The server did not echo collabV1: write nothing, keep local records, fail closed.
+        for b in self.bindings.values():
+            if b["roomId"] == room_id and b.get("collab") and not b.get("pending"):
+                b["availability"] = None
+                self._apply_availability(b)
+        if any(b["roomId"] == room_id and b.get("collab") for b in self.bindings.values()):
+            self._save()
+            self.message = "服务端未启用话题能力，已停止新生成"
+        else:
+            self.message = "服务端未启用话题能力，无法按话题绑定"
+        self.notice = ""
 
     def _adopt(self, b, a):
         old = b["key"]
         new = f"{b['roomId']}/{a['agentId']}"
         if new in self.bindings:
             return
-        b["agentId"] = a["agentId"]
-        b["key"] = new
-        b.pop("pending", None)
-        b.pop("sent", None)
-        b.pop("unreplied", None)
-        b["server"] = a
-        self.bindings.pop(old, None)
-        self.bindings[new] = b
+        collab = bool(b.get("collab"))
+        with self.store.group_write():
+            if collab:
+                self._finalize_claim(b, a["agentId"], a)
+            b["agentId"] = a["agentId"]
+            b["key"] = new
+            b.pop("pending", None)
+            b.pop("sent", None)
+            b.pop("unreplied", None)
+            b["server"] = a
+            if collab:
+                b["displayName"] = a.get("displayName", b.get("displayName"))
+                b["rows"] = [a]
+                b["topicIds"] = [a["topicId"]] if a.get("topicId") else []
+                b["availability"] = aggregate_availability([a])
+            self.bindings.pop(old, None)
+            self.bindings[new] = b
+            self.store.group_state("agents", "bindings", self._state())
         if self.selected == old:
             self.selected = new
         msg, ntc = self.notes.pop(old, ["", ""])
         self.notes[new] = [msg, ntc]
+        if collab:
+            self._apply_availability(b)
+
+    def _finalize_claim(self, b, agent_id, row):
+        """Inside a transaction: turn a pending topic reservation into the confirmed record."""
+        claim = b.pop("claim", None)
+        if claim is not None:
+            self.book.drop_claim_unlocked(claim)
+            if b.get("tid"):
+                self.book.release_owner_unlocked(b["tid"], claim)
+        ident = b.get("identity")
+        if b.get("topicId") and b.get("tid") and ident:
+            self.book.put_unlocked(
+                ident,
+                b["roomId"],
+                agent_id,
+                b["topicId"],
+                b["tid"],
+                b.get("anchor"),
+                b.get("expiresAtMs", 0),
+            )
 
     def _handle_bind(self, data, ctx):
         b = self.bindings.get(ctx["key"])
@@ -1308,15 +1831,26 @@ class AgentsClient:
         )
         new = f"{b['roomId']}/{data['agentId']}"
         check(new not in self.bindings or self.bindings[new] is b, "会话已占用")
+        collab = bool(b.get("collab"))
+        row = parse_bind(data, b.get("topicId")) if collab else None
         old = b["key"]
-        b["agentId"] = data["agentId"]
-        b["key"] = new
-        b.pop("pending", None)
-        b.pop("sent", None)
-        b.pop("unreplied", None)
-        b["mode"] = b.get("mode", "review")
-        self.bindings.pop(old)
-        self.bindings[new] = b
+        with self.store.group_write():
+            if collab:
+                self._finalize_claim(b, data["agentId"], row)
+            b["agentId"] = data["agentId"]
+            b["key"] = new
+            b.pop("pending", None)
+            b.pop("sent", None)
+            b.pop("unreplied", None)
+            b["mode"] = b.get("mode", "review")
+            if collab:
+                b["displayName"] = row["displayName"]
+                b["rows"] = [row]
+                b["topicIds"] = [row["topicId"]] if row["topicId"] else []
+                b["availability"] = row["availability"]
+            self.bindings.pop(old)
+            self.bindings[new] = b
+            self.store.group_state("agents", "bindings", self._state())
         if self.selected == old:
             self.selected = new
         msg, ntc = self.notes.pop(old, ["", ""])
@@ -1324,7 +1858,8 @@ class AgentsClient:
         m = "已绑定为 " + b["alias"] + ("（自动讨论，仅本房本次有效）" if b.get("auto") else "（逐条确认）")
         self._note(new, message=m, notice="")
         b["due"] = 0
-        self._save()
+        if collab:
+            self._apply_availability(b)
 
     def _handle_mode(self, data, ctx):
         b = self.bindings.get(ctx["key"])
@@ -1385,6 +1920,11 @@ class AgentsClient:
         state, rev, job = data["state"], data["revision"], data["job"]
         check(type(rev) is int and rev >= b["revision"] and state in ("active", "paused"), "房间不可用")
         b["due"] = self.now() + (0 if decisions else POLL_INTERVAL)
+        if b.get("collab") and data.get("collabV1") is not True:
+            # The server dropped the collab negotiation: fail closed, keep records and request.
+            b["availability"] = None
+            self._apply_availability(b)
+            return
         if state == "active" and job is not None:
             check(
                 isinstance(job, dict)
@@ -1395,13 +1935,27 @@ class AgentsClient:
                 "任务不符",
             )
             # Structural V2 validation; a foreign or malformed job fails only this binding.
-            key = validate_job(b["tid"], job)
-            check(
-                key["agentId"] == b["agentId"]
-                and key["roomId"] == b["roomId"]
-                and key["slot"] == b["alias"],
-                "任务不符",
-            )
+            if b.get("collab"):
+                tid = self._round_tid(b)
+                if not tid or b.get("runJob") != job["jobId"]:
+                    self._resolve_round(b, job)
+                    tid = self._round_tid(b)
+                if tid is not None:
+                    key = validate_job(tid, job)
+                    check(
+                        key["agentId"] == b["agentId"]
+                        and key["roomId"] == b["roomId"]
+                        and key["slot"] == b["alias"],
+                        "任务不符",
+                    )
+            else:
+                key = validate_job(b["tid"], job)
+                check(
+                    key["agentId"] == b["agentId"]
+                    and key["roomId"] == b["roomId"]
+                    and key["slot"] == b["alias"],
+                    "任务不符",
+                )
         changed = rev != b["revision"]
         if (
             not changed
@@ -1423,11 +1977,12 @@ class AgentsClient:
                 return
             decisions = None
         if not b.get("job") and "retiring" not in b:
-            owner = self.store.group_state("thread", b["tid"])
+            tid = self._round_tid(b)
+            owner = self.store.group_state("thread", tid) if tid else None
             if owner:
                 prior = self.store.group_state("job", owner)
                 if "end" not in prior:
-                    self._turn(b).tick(b["tid"])
+                    self._turn(b).tick(tid)
                     prior = self.store.group_state("job", owner)
                 if "end" in prior and prior["anchor"] == b["anchor"] and prior["end"] != b["anchor"]:
                     b["anchor"] = prior["end"]
@@ -1459,6 +2014,9 @@ class AgentsClient:
             self._save()
             return
         if not job or job["jobId"] == b.get("done"):
+            if self._gated(b):
+                # Keep the device-availability warning visible until the device is usable again.
+                return
             notice = self.notes.get(b["key"], ["", ""])[1]
             self._note(b["key"], message="" if notice else "等待群内点名")
             return
@@ -1481,15 +2039,27 @@ class AgentsClient:
                 return self._finish(b, "declined")
             if phase == "preview":
                 return self._finish(b, "ok", decisions[2])
+        if phase == "confirm" and b.get("collab"):
+            if self._gated(b):
+                # Stop new generation, keep the request; a fresh room_agents answer may lift it.
+                if decisions:
+                    self._note(b["key"], message=gate_message(b.get("availability")), notice="")
+                return
+            if not self._resolve_round(b, job):
+                return
+        tid = self._round_tid(b)
         if phase == "confirm" and (self._automatic(b, job) or decisions):
             if self.g.stopped():
                 return
+            check(tid is not None, "请先选择本次使用的话题会话，请求已保留")
             if self.store.group_state("job", job["jobId"]):
                 return self._finish(b, "blocked")
             b["phase"] = "running"
             self._save()
+            if b.get("collab"):
+                self._align_fence(b, tid, job)
             status = self._turn(b).begin(
-                b["tid"],
+                tid,
                 job,
                 b["anchor"],
                 allow=lambda: (
@@ -1499,7 +2069,8 @@ class AgentsClient:
                 ),
             )
         elif phase == "running":
-            status = self._turn(b).tick(b["tid"], job)
+            check(tid is not None, "任务不符")
+            status = self._turn(b).tick(tid, job)
         else:
             return
         if isinstance(status, Draft):
@@ -1536,6 +2107,14 @@ class AgentsClient:
             return self._bind(args)
         if op == "mode":
             return self._mode(args)
+        if op == "topic_probe":
+            return self._topic_probe(args)
+        if op == "topic_bind":
+            return self._topic_bind(args)
+        if op == "topic_use":
+            return self._topic_use(args)
+        if op == "topic_watch":
+            return self._topic_watch(args)
         if op in ("accept", "decline"):
             b = self._find(args.get("agentId"))
             if b is None and args.get("agentId") is None:
@@ -1549,6 +2128,13 @@ class AgentsClient:
                 and not b.get("halted"),
                 "任务已变化",
             )
+            if op == "accept" and b.get("collab") and phase == "confirm":
+                # Command-side gate; poll handling re-checks authoritatively.
+                check(not self._gated(b), gate_message(b.get("availability")))
+                check(
+                    b.get("runTid") and b.get("runJob") == b["job"]["jobId"],
+                    "请先选择本次使用的话题会话，请求已保留",
+                )
             b["action"] = (op, phase, args.get("text", ""))
             b["due"] = 0
             return
@@ -1671,7 +2257,7 @@ class AgentsClient:
                 "revision": room["revision"],
             }
             self.bindings[key] = b
-            self.store.group_state("agents", "bindings", self.bindings)
+            self.store.group_state("agents", "bindings", self._state())
         b["auto"] = auto
         b["auto_fence"] = None
         b["due"] = 0
@@ -1710,6 +2296,13 @@ class AgentsClient:
         if mode == ("auto" if auto else "review"):
             self._note(key, message="当前已是" + ("自动讨论" if auto else "逐条确认"))
             return
+        if b.get("collab") and mode == "auto":
+            check(not self._gated(b), gate_message(b.get("availability")))
+            if b.get("job"):
+                check(
+                    b.get("runTid") and b.get("runJob") == b["job"]["jobId"],
+                    "请先选择本次使用的话题会话，请求已保留",
+                )
         if mode == "review":
             b["auto"] = False
             b["auto_fence"] = None
@@ -1728,6 +2321,380 @@ class AgentsClient:
             m = "正在同步自动讨论；服务器将暂停本房，确认后由房主在群内继续"
             self._note(key, message=m, notice=m)
         b["switch"] = mode
+
+    # -- topic binding --------------------------------------------------------
+
+    def _identity_ok(self):
+        d = self.tea.config
+        ident = self.g.identity
+        check(
+            isinstance(ident, list) and ident == [d.get("site"), d.get("uid"), d.get("id")],
+            "请核对本人身份和设备",
+        )
+        return list(ident)
+
+    def _pick_binding(self, args):
+        if args.get("key") is not None:
+            return self.bindings.get(args.get("key"))
+        if args.get("agentId") is not None:
+            return self._find(args.get("agentId"))
+        return self.bindings.get(self.selected)
+
+    def _resolve_round(self, b, job):
+        """Choose this round's actual session from Vault records only, never from recency."""
+        topic = b.get("topic")
+        if (
+            b.get("runJob") == job["jobId"]
+            and b.get("runTid")
+            and isinstance(topic, dict)
+            and topic.get("status") in ("unique", "chosen")
+        ):
+            return True
+        result = self.book.resolve(
+            b.get("identity") or [],
+            b["roomId"],
+            b.get("agentId"),
+            b.get("topicIds") or [],
+            self.g.engine.client,
+            job_id=job["jobId"],
+        )
+        b["topic"] = result
+        if result["status"] not in ("unique", "chosen"):
+            b["runTid"] = b["runJob"] = None
+            b.pop("runTopic", None)
+            b.pop("runTitle", None)
+            message = (
+                "本 Agent 关联多个话题会话，请在话题会话区选择本次使用哪一个，请求已保留"
+                if result["status"] == "ambiguous"
+                else "尚未确定话题对应的本机会话，请在话题会话区新建或选择已有会话，请求已保留"
+            )
+            self._note(b["key"], message=message, notice="")
+            self._save()
+            return False
+        b["runTid"] = result["tid"]
+        b["runTopic"] = result["topicId"]
+        b["runTitle"] = result["title"]
+        b["runJob"] = job["jobId"]
+        b["anchor"] = result["anchor"]
+        self._note(b["key"], message="", notice="")
+        self._save()
+        return True
+
+    def _scan_new(self):
+        watch = self.watch
+        if not watch:
+            return
+        client = self.g.engine.client
+        try:
+            rows = client.threads()["rows"]
+        except Problem:
+            return
+        seen = {item["tid"] for item in watch.get("seen", [])}
+        fresh = detect_new_threads(
+            set(watch.get("baseline") or []) | seen,
+            rows,
+            lambda tid: reserved(self.store, tid),
+            client.snapshot,
+        )
+        for item in fresh:
+            if item["tid"] not in seen and len(watch["seen"]) < 8:
+                seen.add(item["tid"])
+                watch["seen"].append(item)
+
+    def _topic_probe(self, args):
+        room_id = args.get("roomId")
+        check(
+            isinstance(room_id, str) and any(r["roomId"] == room_id for r in self.rooms),
+            "请先刷新房间",
+        )
+        check(not self.busy(), "请等待上次操作完成")
+        self._identity_ok()
+        self.queue = [
+            q for q in self.queue if not (q.get("kind") == "probe" and q.get("roomId") == room_id)
+        ]
+        self.queue.insert(0, {"kind": "probe", "roomId": room_id})
+        self.message = "正在检测该房间是否支持话题绑定"
+        self.notice = ""
+
+    def _topic_bind(self, args):
+        g = self.g
+        room = args.get("room")
+        if room is None:
+            room = next((r for r in self.rooms if r["roomId"] == args.get("roomId")), None)
+        alias = args.get("alias")
+        tid = args.get("tid") or None
+        topic_id = args.get("topicId") or None
+        check(
+            isinstance(room, dict)
+            and set(room) == V2_ROOM_KEYS
+            and room.get("expiresAtMs", 0) > self.now() * 1000
+            and any(r["roomId"] == room.get("roomId") for r in self.rooms)
+            and args.get("consent") is True,
+            "请核对房间和授权",
+        )
+        room_id = room["roomId"]
+        check(self._is_collab(room_id), "服务端未启用话题能力，请先检测该房间")
+        check(alias in ALIASES, "请选择 A–F 别名")
+        role = role_text(args.get("roleText", "") or "")
+        auto = args.get("auto") is True
+        check(valid_id(topic_id), "话题编号无效，请从房间网页复制话题编号")
+        ident = self._identity_ok()
+        check(not self.busy(), "请等待上次操作完成")
+        anchor = None
+        if tid is not None:
+            check(valid_id(tid), "会话已占用")
+            check(not reserved(self.store, tid, g.engine.client), "会话已占用")
+            check(
+                all(r.terminal or tid not in r.targets.values() for r in g.engine.rooms.values()),
+                "会话已占用",
+            )
+            _, turns = g.engine.client.snapshot(tid)
+            check(
+                turns and turns[0]["status"] == "completed" and valid_id(turns[0]["id"]),
+                "请选择空闲会话",
+            )
+            anchor = turns[0]["id"]
+            owner = self.store.group_state("thread", tid)
+            check(
+                not owner or self.store.group_state("job", owner).get("end") == anchor,
+                "群会话锚点已变化，请选择专用会话",
+            )
+        existing = next(
+            (
+                b
+                for b in self.bindings.values()
+                if b.get("roomId") == room_id and b.get("alias") == alias
+            ),
+            None,
+        )
+        if existing is not None:
+            check(
+                existing.get("collab") and not existing.get("pending") and existing.get("agentId"),
+                "请等待上次操作完成",
+            )
+            check(not existing.get("stop"), "本机已停止，请先解绑")
+            check(not existing.get("halted"), "该绑定已停用，请解绑后重新绑定")
+            check(self.now() * 1000 < existing["expiresAtMs"], "房间已到期，请刷新绑定")
+            check(not self._gated(existing), gate_message(existing.get("availability")))
+            check(topic_id not in (existing.get("topicIds") or []), "该话题已绑定本机 Agent")
+            check(
+                not any(
+                    other is not existing
+                    and other["roomId"] == room_id
+                    and topic_id in (other.get("topicIds") or [])
+                    for other in self.bindings.values()
+                ),
+                "该话题已绑定其他 Agent",
+            )
+            claim_key = f"{room_id}/topic-{secrets.token_hex(4)}" if tid is not None else None
+            with self.store.group_write():
+                agents = self.store.group_state("agents", "bindings") or {}
+                check(
+                    not any(b.get("tid") == tid for b in agents.values() if tid),
+                    "会话已占用",
+                )
+                check(
+                    self.store.group_state("thread_topic", tid) is None if tid else True,
+                    "会话已占用",
+                )
+                prior = self.store.group_state("thread", tid) if tid else None
+                check(
+                    not prior or self.store.group_state("job", prior).get("end") == anchor,
+                    "群会话锚点已变化，请选择专用会话",
+                )
+                if tid is not None:
+                    self.book.claim_unlocked(
+                        claim_key, ident, room_id, topic_id, tid, anchor, existing["expiresAtMs"]
+                    )
+                    self.book.reserve_owner_unlocked(
+                        tid, [*ident, room_id, existing["agentId"], topic_id]
+                    )
+                existing["topicAdd"] = {
+                    "claim": claim_key,
+                    "topicId": topic_id,
+                    "tid": tid,
+                    "anchor": anchor,
+                    "sent": False,
+                }
+                self.store.group_state("agents", "bindings", self._state())
+            existing["due"] = 0
+            self._note(existing["key"], message="正在绑定话题，请稍候", notice="")
+            return
+        check(
+            not any(
+                b.get("roomId") == room_id and b.get("alias") == alias
+                for b in self.bindings.values()
+            ),
+            "该别名已在本机绑定",
+        )
+        key = f"{room_id}/pending-{secrets.token_hex(4)}"
+        with self.store.group_write():
+            agents = self.store.group_state("agents", "bindings") or {}
+            check(not any(b.get("tid") == tid for b in agents.values() if tid), "会话已占用")
+            check(
+                not any(
+                    b.get("roomId") == room_id and b.get("alias") == alias
+                    for b in agents.values()
+                ),
+                "该别名已在本机绑定",
+            )
+            check(
+                self.store.group_state("thread_topic", tid) is None if tid else True,
+                "会话已占用",
+            )
+            prior = self.store.group_state("thread", tid) if tid else None
+            check(
+                not prior or self.store.group_state("job", prior).get("end") == anchor,
+                "群会话锚点已变化，请选择专用会话",
+            )
+            claim = key if tid is not None else None
+            if claim is not None:
+                self.book.claim_unlocked(
+                    claim, ident, room_id, topic_id, tid, anchor, room["expiresAtMs"]
+                )
+                self.book.reserve_owner_unlocked(tid, claim)
+            b = {
+                "key": key,
+                "roomId": room_id,
+                "label": room["label"],
+                "agentId": None,
+                "alias": alias,
+                "roleText": role,
+                "pending": True,
+                "sent": False,
+                "identity": ident,
+                "tid": tid,
+                "anchor": anchor,
+                "mode": "auto" if auto else "review",
+                "expiresAtMs": room["expiresAtMs"],
+                "revision": room["revision"],
+                "collab": True,
+                "topicId": topic_id,
+                "claim": claim,
+            }
+            self.bindings[key] = b
+            self.store.group_state("agents", "bindings", self._state())
+        b["auto"] = auto
+        b["auto_fence"] = None
+        b["due"] = 0
+        self.selected = key
+        self.message = ""
+        self.notice = ""
+
+    def _choose_topic(self, b, args):
+        job_id = args.get("jobId")
+        topic_id = args.get("topicId")
+        job = b.get("job")
+        check(job is not None and job.get("jobId") == job_id, "任务已变化")
+        check(b.get("phase") in ("checking", "confirm"), "任务已变化")
+        state = b.get("topic") or {}
+        check(
+            state.get("status") == "ambiguous"
+            and any(c["topicId"] == topic_id for c in state.get("candidates") or []),
+            "请选择列表中的候选话题",
+        )
+        self.book.choose(job_id, topic_id)
+        b.pop("topic", None)
+        b["due"] = 0
+        self._note(b["key"], message="已选择本次使用的话题，请确认入队", notice="")
+
+    def _topic_use(self, args):
+        g = self.g
+        b = self._pick_binding(args)
+        check(
+            b is not None and b.get("collab") and not b.get("pending") and b.get("agentId"),
+            "请先绑定话题 Agent",
+        )
+        check(not b.get("stop"), "本机已停止，请先解绑")
+        check(not b.get("halted"), "该绑定已停用，请解绑后重新绑定")
+        check(not b.get("topicAdd") and not b.get("use"), "请等待上次操作完成")
+        d = self.tea.config
+        ident = b.get("identity")
+        check(
+            isinstance(ident, list)
+            and ident == self.g.identity == [d.get("site"), d.get("uid"), d.get("id")],
+            "请核对本人身份和设备",
+        )
+        check(self.now() * 1000 < b["expiresAtMs"], "房间已到期，请刷新绑定")
+        if args.get("jobId") and not args.get("tid"):
+            return self._choose_topic(b, args)
+        topic_id = args.get("topicId")
+        check(valid_id(topic_id), "话题编号无效，请从房间网页复制话题编号")
+        check(args.get("consent") is True, "请重新确认授权")
+        check(topic_id in (b.get("topicIds") or []), "该话题尚未关联本机 Agent，请先绑定话题")
+        tid = args.get("tid")
+        check(valid_id(tid), "会话已占用")
+        # Switching threads: handle the old draft first.
+        check(
+            b.get("phase") not in ("running", "preview", "sending"),
+            "请先处理当前草稿：确认公开发送或取消答复",
+        )
+        job = b.get("job")
+        if job:
+            row = self.store.group_state("job", job["jobId"])
+            check(not row or "draft" not in row, "请先处理当前草稿：确认公开发送或取消答复")
+        current = self.book.get(b["identity"], b["roomId"], b["agentId"], topic_id)
+        if current and current["tid"] == tid:
+            self._note(b["key"], message="当前已是该会话")
+            return
+        check(not self.busy(), "请等待上次操作完成")
+        check(not reserved(self.store, tid, g.engine.client), "会话已占用")
+        check(
+            all(r.terminal or tid not in r.targets.values() for r in g.engine.rooms.values()),
+            "会话已占用",
+        )
+        try:
+            _, turns = g.engine.client.snapshot(tid)
+        except Problem as exc:
+            raise Problem("请选择空闲且已完成过回复的会话") from exc
+        check(
+            turns and turns[0]["status"] == "completed" and valid_id(turns[0]["id"]),
+            "请选择空闲会话",
+        )
+        anchor = turns[0]["id"]
+        owner = self.store.group_state("thread", tid)
+        check(
+            not owner or self.store.group_state("job", owner).get("end") == anchor,
+            "群会话锚点已变化，请选择专用会话",
+        )
+        # Re-check availability with a fresh room_agents answer before changing the session.
+        b["use"] = {
+            "topicId": topic_id,
+            "tid": tid,
+            "anchor": anchor,
+            "jobId": (job or {}).get("jobId"),
+        }
+        self.queue = [
+            q
+            for q in self.queue
+            if not (
+                q.get("kind") == "agents" and q.get("fresh") and q.get("roomId") == b["roomId"]
+            )
+        ]
+        self.queue.append({"kind": "agents", "roomId": b["roomId"], "quiet": False, "fresh": True})
+        b["due"] = 0
+        self._note(b["key"], message="正在重新核对设备可用性", notice="")
+
+    def _topic_watch(self, args):
+        g = self.g
+        if args.get("on") is False:
+            self.watch = None
+            return
+        b = self._pick_binding(args)
+        check(b is not None and b.get("collab") and b.get("agentId"), "请先绑定话题 Agent")
+        check(not b.get("stop") and not b.get("halted"), "本机已停止，请先解绑")
+        check(self.now() * 1000 < b["expiresAtMs"], "房间已到期，请刷新绑定")
+        if self.watch and self.watch.get("key") == b["key"] and not args.get("reset"):
+            self.watch["next"] = self.now()
+            return
+        rows = g.engine.client.threads()["rows"]
+        self.watch = {
+            "key": b["key"],
+            "roomId": b["roomId"],
+            "baseline": sorted(r["id"] for r in rows),
+            "seen": [],
+            "next": self.now() + WATCH_INTERVAL,
+        }
 
     # -- presentation ---------------------------------------------------------
 
@@ -1755,7 +2722,96 @@ class AgentsClient:
             "legacy": bool(server.get("legacy", False)),
             "phase": b.get("phase"),
             "draft": bool(b.get("draft")),
+            "collab": bool(b.get("collab")),
+            "availability": b.get("availability") if b.get("collab") else None,
+            "topicIds": list(b.get("topicIds") or []),
+            "displayName": b.get("displayName") or "",
         }
+
+    def _is_collab(self, room_id):
+        """A room is negotiated once this process proved collabV1 or Vault holds its collab binds."""
+        if not room_id:
+            return False
+        if room_id in self.collab:
+            return True
+        if any(b.get("roomId") == room_id and b.get("collab") for b in self.bindings.values()):
+            self.collab.add(room_id)
+            return True
+        return False
+
+    def _topic_view(self, b):
+        collab = bool(b.get("collab"))
+        availability = b.get("availability") if collab else None
+        gated = self._gated(b) if collab else False
+        records = []
+        if collab and b.get("identity") and b.get("agentId"):
+            records = self.book.records(b["identity"], b["roomId"], b["agentId"], purge=False)
+        state = b.get("topic")
+        titles = {}
+        if isinstance(state, dict):
+            if state.get("tid") and state.get("title"):
+                titles[state["tid"]] = state["title"]
+            for cand in state.get("candidates") or []:
+                titles[cand["tid"]] = cand["title"]
+        if b.get("runTid") and b.get("runTitle"):
+            titles.setdefault(b["runTid"], b["runTitle"])
+        topics = [
+            {
+                "topicId": rec["topicId"],
+                "short": short_topic(rec["topicId"]),
+                "tid": rec["tid"],
+                "anchor": rec["anchor"],
+                "expiresAtMs": rec["expiresAtMs"],
+                "title": titles.get(rec["tid"], ""),
+            }
+            for rec in records
+        ]
+        # Between rounds the selected session is the single confirmed record for this
+        # Agent; with several topics nothing is picked until the owner chooses.
+        session_tid = b.get("runTid")
+        session_topic = b.get("runTopic")
+        if (
+            not session_tid
+            and collab
+            and len(records) == 1
+            and not (isinstance(state, dict) and state.get("status") == "ambiguous")
+        ):
+            session_tid = records[0]["tid"]
+            session_topic = records[0]["topicId"]
+        session_title = b.get("runTitle") if b.get("runTid") else ""
+        if not session_title and session_tid:
+            session_title = titles.get(session_tid, "")
+        return {
+            "collab": collab,
+            "availability": availability,
+            "gated": gated,
+            "gateMessage": gate_message(availability) if gated else "",
+            "topicIds": list(b.get("topicIds") or []),
+            "topics": topics,
+            "topic": deepcopy(state) if isinstance(state, dict) else None,
+            "candidates": deepcopy((state or {}).get("candidates") or [])
+            if isinstance(state, dict)
+            else [],
+            "session": {
+                "tid": session_tid,
+                "topicId": session_topic,
+                "title": session_title,
+            },
+            "watch": self._watch_view(b),
+        }
+
+    def _watch_view(self, b):
+        watch = self.watch
+        if not watch or not b or watch.get("key") != b.get("key"):
+            return {"active": False, "seen": []}
+        return {"active": True, "seen": [dict(s) for s in watch.get("seen", [])]}
+
+    def _collab_room_ids(self):
+        rooms = set(self.collab)
+        rooms.update(
+            b["roomId"] for b in self.bindings.values() if b.get("collab") and b.get("roomId")
+        )
+        return sorted(rooms)
 
     def view(self):
         keys = sorted(
@@ -1773,7 +2829,7 @@ class AgentsClient:
         message = self.message or msg or notice or self.notice
         rooms = deepcopy(self.rooms)
         if b and not (self.tea.info and self.g.identity == b.get("identity")):
-            return {
+            out = {
                 "protocol": "v2",
                 "rooms": rooms,
                 "agents": agents,
@@ -1790,39 +2846,43 @@ class AgentsClient:
                 "mode": "review",
                 "switching": False,
                 "busy": True,
+                "collabRooms": self._collab_room_ids(),
                 "message": "本机已停止，等待核实身份后通知服务器"
                 if b.get("stop")
                 else "尚未核实身份，仅可在本机解绑",
             }
+            out.update(self._topic_view(b))
+            return out
         job = b.get("job") or {}
         auto = bool(b.get("auto"))
-        return deepcopy(
-            {
-                "protocol": "v2",
-                "rooms": rooms,
-                "agents": agents,
-                "selected": sel,
-                "message": message,
-                "auto": auto,
-                "mode": "auto" if auto else "review",
-                "roomId": b.get("roomId"),
-                "agentId": b.get("agentId"),
-                "switching": bool(
-                    b.get("switch")
-                    or self.pending
-                    and self.pending[1].get("kind") == "mode"
-                ),
-                "label": b.get("label"),
-                "slot": b.get("alias"),
-                "alias": b.get("alias"),
-                "roleText": b.get("roleText", ""),
-                "stopping": bool(b.get("stop")),
-                "halted": bool(b.get("halted")),
-                "pending": bool(b.get("pending")),
-                "phase": b.get("phase"),
-                "draft": b.get("draft", ""),
-                "events": job.get("events", []),
-                "jid": job.get("jobId"),
-                "busy": self.busy(),
-            }
-        )
+        out = {
+            "protocol": "v2",
+            "rooms": rooms,
+            "agents": agents,
+            "selected": sel,
+            "message": message,
+            "auto": auto,
+            "mode": "auto" if auto else "review",
+            "roomId": b.get("roomId"),
+            "agentId": b.get("agentId"),
+            "switching": bool(
+                b.get("switch")
+                or self.pending
+                and self.pending[1].get("kind") == "mode"
+            ),
+            "label": b.get("label"),
+            "slot": b.get("alias"),
+            "alias": b.get("alias"),
+            "roleText": b.get("roleText", ""),
+            "stopping": bool(b.get("stop")),
+            "halted": bool(b.get("halted")),
+            "pending": bool(b.get("pending")),
+            "phase": b.get("phase"),
+            "draft": b.get("draft", ""),
+            "events": job.get("events", []),
+            "jid": job.get("jobId"),
+            "busy": self.busy(),
+            "collabRooms": self._collab_room_ids(),
+        }
+        out.update(self._topic_view(b))
+        return deepcopy(out)
