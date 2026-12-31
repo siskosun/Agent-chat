@@ -7,6 +7,7 @@ from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QLineEdit, QPlainTe
 
 from .common import Problem
 from .compose import Picker, confirm
+from .group_report import REPORT_PHASE_TEXT
 from .group_turn import role_text
 from .visual import GRAY, INK, RUST, box, btn, label, row
 
@@ -49,6 +50,26 @@ TODO_RECEIPT_TEXT = {
     "delivered": "已送达",
     "invalid": "原回执已失效，请核对公开记录",
 }
+
+REPORT_PHASE_CHOICES = (
+    ("started", "已开始"),
+    ("progress", "进行中"),
+    ("blocked", "已阻塞"),
+    ("terminal", "已完成"),
+)
+REPORT_BASIS_CHOICES = (
+    ("result", "结果"),
+    ("not_reproduced", "未复现"),
+    ("failed", "失败"),
+)
+REPORT_MODE_CHOICES = (
+    ("review", "先预览"),
+    ("final", "仅完成"),
+    ("milestone", "约定里程碑"),
+    ("live", "持续进度"),
+    ("off", "关闭汇报"),
+)
+REPORT_PREVIEW_EMPTY = "本机预览：保存后在此核对将要公开的摘要（固定模板，仅本机显示）"
 
 
 def _topic_short(a):
@@ -215,6 +236,127 @@ class GroupPage(QDialog):
         layout.addWidget(self.inboxbox)
         self.inboxtoggle.setVisible(False)
         self.inboxbox.setVisible(False)
+        # C03 progress reports; hidden unless agentsV2 + collabV1 + bound (+ enabled for the box).
+        self.reporttoggle = btn("开启本房进展汇报", self.report_toggle, "link", h=30)
+        self.reporttoggle.setObjectName("reporttoggle")
+        layout.addWidget(self.reporttoggle)
+        self.reportbox = QWidget()
+        self.reportbox.setObjectName("reportbox")
+        report_layout = box(self.reportbox, pad=0, gap=5)
+        self.reportcombo = QComboBox()
+        self.reportcombo.setObjectName("reportcombo")
+        self.reportcombo.setMinimumHeight(32)
+        self.reportcombo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.reportcombo.setMinimumContentsLength(10)
+        report_layout.addWidget(self.reportcombo)
+        self.reporttodos = QComboBox()
+        self.reporttodos.setObjectName("reporttodos")
+        self.reporttodos.setMinimumHeight(30)
+        self.reporttodos.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.reporttodos.setMinimumContentsLength(10)
+        report_layout.addWidget(self.reporttodos)
+        self.reportstate = label("", 12, RUST, 500, True)
+        self.reportstate.setObjectName("reportstate")
+        report_layout.addWidget(self.reportstate)
+        self.reportinfo = label("", 12, GRAY, 500, True)
+        self.reportinfo.setObjectName("reportinfo")
+        report_layout.addWidget(self.reportinfo)
+        self.reporttarget = QLineEdit()
+        self.reporttarget.setObjectName("reporttarget")
+        self.reporttarget.setPlaceholderText("目标/标题（≤120 字，仅本人手填，勿填路径、凭据或私稿）")
+        self.reporttarget.setMaxLength(120)
+        self.reporttarget.setMinimumHeight(36)
+        report_layout.addWidget(self.reporttarget)
+        report_form = row()
+        self.reportphase = QComboBox()
+        self.reportphase.setObjectName("reportphase")
+        for value, text in REPORT_PHASE_CHOICES:
+            self.reportphase.addItem(text, value)
+        self.reportbasis = QComboBox()
+        self.reportbasis.setObjectName("reportbasis")
+        for value, text in REPORT_BASIS_CHOICES:
+            self.reportbasis.addItem(text, value)
+        report_form.addWidget(label("阶段", 12, GRAY))
+        report_form.addWidget(self.reportphase, 1)
+        report_form.addWidget(label("依据", 12, GRAY))
+        report_form.addWidget(self.reportbasis, 1)
+        report_layout.addLayout(report_form)
+        self.reportoutcomes = QPlainTextEdit()
+        self.reportoutcomes.setObjectName("reportoutcomes")
+        self.reportoutcomes.setFixedHeight(46)
+        self.reportoutcomes.setPlaceholderText("成果：每行一条，≤6 行、每行 ≤280 字")
+        report_layout.addWidget(self.reportoutcomes)
+        self.reportblockers = QPlainTextEdit()
+        self.reportblockers.setObjectName("reportblockers")
+        self.reportblockers.setFixedHeight(46)
+        self.reportblockers.setPlaceholderText("阻塞：每行一条，≤6 行、每行 ≤280 字")
+        report_layout.addWidget(self.reportblockers)
+        self.reporttime = label("更新时间：保存时取本机时钟（不伪造未来时间）", 12, GRAY, 500, True)
+        self.reporttime.setObjectName("reporttime")
+        report_layout.addWidget(self.reporttime)
+        self.reportpreview = QPlainTextEdit()
+        self.reportpreview.setObjectName("reportpreview")
+        self.reportpreview.setReadOnly(True)
+        self.reportpreview.setFixedHeight(92)
+        self.reportpreview.setPlaceholderText(REPORT_PREVIEW_EMPTY)
+        report_layout.addWidget(self.reportpreview)
+        self.reportconsent = QCheckBox("我确认公开这一版摘要")
+        self.reportconsent.setObjectName("reportconsent")
+        self.reportconsent.setToolTip("未勾选并二次确认前不会提交本机待审摘要；每次新版本都需重新勾选")
+        report_layout.addWidget(self.reportconsent)
+        report_line = row()
+        self.reportsave = btn("保存为本机待办（不发送）", self.report_save, h=32)
+        self.reportsave.setObjectName("reportsave")
+        self.reportreject = btn("拒发", self.report_reject, "link", h=30)
+        self.reportreject.setObjectName("reportreject")
+        report_line.addWidget(self.reportsave)
+        report_line.addStretch()
+        report_line.addWidget(self.reportreject)
+        report_layout.addLayout(report_line)
+        report_send = row()
+        self.reportconfirm = btn("确认分享这一条", self.report_confirm, "primary", h=32)
+        self.reportconfirm.setObjectName("reportconfirm")
+        self.reportconfirm.setStyleSheet(
+            "QPushButton {background:#156750;color:#FFFFFF;border:1px solid #156750;}"
+            "QPushButton:disabled {background:#EBEFEB;color:#97A39F;border:1px solid #E4EAE5;}"
+        )
+        self.reportreconcile = btn("核对原提交", self.report_reconcile, "link", h=30)
+        self.reportreconcile.setObjectName("reportreconcile")
+        report_send.addWidget(self.reportconfirm)
+        report_send.addStretch()
+        report_send.addWidget(self.reportreconcile)
+        report_layout.addLayout(report_send)
+        report_mode = row()
+        self.reportmode = QComboBox()
+        self.reportmode.setObjectName("reportmode")
+        for value, text in REPORT_MODE_CHOICES:
+            self.reportmode.addItem(text, value)
+        self.reportmodeapply = btn("调整汇报约定", self.report_mode_clicked, "link", h=30)
+        self.reportmodeapply.setObjectName("reportmodeapply")
+        report_mode.addWidget(label("约定", 12, GRAY))
+        report_mode.addWidget(self.reportmode, 1)
+        report_mode.addWidget(self.reportmodeapply)
+        report_layout.addLayout(report_mode)
+        self.reportplaninfo = label("", 12, RUST, 500, True)
+        self.reportplaninfo.setObjectName("reportplaninfo")
+        report_layout.addWidget(self.reportplaninfo)
+        report_plan = row()
+        self.reportplanconfirm = btn("确认扩大", self.report_plan_confirm, h=32)
+        self.reportplanconfirm.setObjectName("reportplanconfirm")
+        self.reportplanwithdraw = btn("撤回方案", self.report_plan_withdraw, "link", h=30)
+        self.reportplanwithdraw.setObjectName("reportplanwithdraw")
+        report_plan.addWidget(self.reportplanconfirm)
+        report_plan.addStretch()
+        report_plan.addWidget(self.reportplanwithdraw)
+        report_plan.addStretch()
+        report_layout.addLayout(report_plan)
+        layout.addWidget(self.reportbox)
+        self.reporttoggle.setVisible(False)
+        self.reportbox.setVisible(False)
         self.status = label("", 14, GRAY, 500, True)
         self.events = QPlainTextEdit()
         self.events.setReadOnly(True)
@@ -255,6 +397,23 @@ class GroupPage(QDialog):
         self.inbox_sig = None
         self.inbox_key = None
         self.inbox_dirty = False
+        self.reportcombo.currentIndexChanged.connect(self.report_choice_changed)
+        self.reporttodos.currentIndexChanged.connect(self.report_todo_changed)
+        self.reportphase.currentIndexChanged.connect(self._report_form_changed)
+        self.reportbasis.currentIndexChanged.connect(self._report_form_changed)
+        self.reporttarget.textChanged.connect(self._report_form_changed)
+        self.reportoutcomes.textChanged.connect(self._report_form_changed)
+        self.reportblockers.textChanged.connect(self._report_form_changed)
+        self.reportconsent.toggled.connect(self._report_consent_toggled)
+        self.report_sig = None
+        self.report_key = None
+        self.report_loading = False
+        self.report_dirty = False
+        self.report_pending = None
+        self.report_consent_version = None
+        self.report_consent_rid = None
+        self.report_consent_token = None
+        self.report_cur_version = None
         self.previous = None
         self.v2previous = None
         self.v2rooms_sig = None
@@ -420,6 +579,8 @@ class GroupPage(QDialog):
             self.topictitle = picker.result_row["title"][:40]
             self.v2consent.setChecked(False)
         picker.deleteLater()
+        if self.topictid and (self.state or {}).get("protocol") == "v2":
+            self.render_v2(self.state)
 
     def watch_new(self):
         state = self.state or {}
@@ -896,6 +1057,7 @@ class GroupPage(QDialog):
             w.setEnabled(ready)
         self._render_topic(state, bound, collab, busy, rows)
         self._render_inbox(state, bound, collab, busy)
+        self._render_report(state, bound, collab, busy)
         mode = "自动讨论" if state.get("auto") else "逐条确认"
         prefix = f"{state['label']} · {state['alias']} · {mode}  " if bound else ""
         message = {
@@ -1222,6 +1384,486 @@ class GroupPage(QDialog):
             return
         self.ask("todo_auto", todoId=todo["todoId"], on=False, **self._todo_fields())
 
+    # -- progress reports (C03) ------------------------------------------------
+
+    def _report_view_now(self):
+        view = (self.state or {}).get("report")
+        return view if isinstance(view, dict) else {}
+
+    def _report_blocked(self, state=None, busy=None):
+        state = self.state if state is None else state
+        state = state or {}
+        return bool(
+            busy
+            or state.get("busy")
+            or state.get("stopping")
+            or state.get("halted")
+            or state.get("pending")
+        )
+
+    def _report_current(self, view=None):
+        view = self._report_view_now() if view is None else view
+        return next((t for t in (view.get("todos") or []) if t.get("current")), None)
+
+    def _report_form_sig(self):
+        phase = self.reportphase.currentData() or "progress"
+        basis = self.reportbasis.currentData() if phase == "terminal" else None
+        outcomes = "\n".join(
+            line.strip() for line in self.reportoutcomes.toPlainText().splitlines() if line.strip()
+        )
+        blockers = "\n".join(
+            line.strip() for line in self.reportblockers.toPlainText().splitlines() if line.strip()
+        )
+        return (self.reporttarget.text().strip(), phase, basis, outcomes, blockers)
+
+    @staticmethod
+    def _report_todo_sig(todo):
+        outcomes = [b[3:] for b in (todo.get("bullets") or []) if b.startswith("成果：")]
+        blockers = [b[3:] for b in (todo.get("bullets") or []) if b.startswith("阻塞：")]
+        phase = todo.get("phase")
+        basis = todo.get("terminalBasis") if phase == "terminal" else None
+        return (
+            (todo.get("heading") or "").strip(),
+            phase,
+            basis,
+            "\n".join(outcomes),
+            "\n".join(blockers),
+        )
+
+    @staticmethod
+    def _report_set_combo(combo, value):
+        idx = combo.findData(value)
+        if idx < 0:
+            return
+        combo.blockSignals(True)
+        combo.setCurrentIndex(idx)
+        combo.blockSignals(False)
+
+    @staticmethod
+    def _report_row_text(row):
+        parts = [f"汇报 {row.get('short', '')}", row.get("modeText") or row.get("mode") or ""]
+        state = row.get("state")
+        if state == "frozen":
+            parts.append("已冻结")
+        elif state == "expired":
+            parts.append("已到期")
+        parts.append(row.get("outboundText") or "")
+        if not row.get("verified"):
+            parts.append("未核实")
+        if row.get("quarantined"):
+            parts.append("回执不明")
+        if row.get("pendingPlan"):
+            parts.append("待确认方案")
+        parts.append(f"v{row.get('policyVersion')}")
+        parts.append(f"{_until(row.get('effectiveExpiresAtMs') or 0)} 到期")
+        return " · ".join(p for p in parts if p)
+
+    @staticmethod
+    def _report_todo_text(todo):
+        version = todo.get("artifactVersion")
+        head = f"待审结论 v{version}（原工作版本）"
+        state = todo.get("state")
+        if state == "rejected":
+            tail = "已拒发" + (" · 已被新工作版本取代" if todo.get("stale") else "")
+            return head + " · " + tail
+        if todo.get("stale"):
+            return head + " · 已被新工作版本取代"
+        if state == "pending":
+            if todo.get("policyStale"):
+                return head + " · 策略已变化"
+            if todo.get("returned"):
+                return head + (" · 已退回待审，待本人确认" if todo.get("current") else " · 非当前 · 已退回待审")
+            return head + (" · 待确认" if todo.get("current") else " · 非当前")
+        if state == "rejected":
+            return head + " · 已拒发"
+        if state == "sent":
+            return head + " · 已确认发送"
+        return head + f" · {state or '已清除'}"
+
+    @staticmethod
+    def _report_time_text(todo):
+        if todo and todo.get("occurredAt"):
+            return (
+                f"更新时间：{_until(todo['occurredAt'])}（版本 v{todo['artifactVersion']}，"
+                "保存或修改时取本机时钟）"
+            )
+        return "更新时间：保存时取本机时钟（不伪造未来时间）"
+
+    @staticmethod
+    def _report_info_text(view, detail):
+        if not detail:
+            return view.get("notice") or "尚无本人汇报约定；请先在网页创建并绑定本机 Agent 与话题"
+        lines = [
+            (
+                f"话题 {detail.get('topicShort') or ''} · Agent {detail.get('agentAlias') or ''} · "
+                f"群/房间 {detail.get('roomLabel') or ''}（短码 {detail.get('roomShort') or ''}）"
+            ),
+            f"实际线程：{detail.get('threadTitle') or '未核实'}（仅本机显示，不回传）",
+            (
+                f"到期 {_until(detail.get('expiresAtMs') or 0)} · 有效到期 "
+                f"{_until(detail.get('effectiveExpiresAtMs') or 0)} · 策略 v{detail.get('policyVersion')}"
+            ),
+            (
+                f"约定：{detail.get('modeText') or ''} · {detail.get('triggerText') or ''} · "
+                f"受众 {detail.get('effectiveAudience') or ''} · {detail.get('outboundText') or ''}"
+            ),
+        ]
+        confirmed = detail.get("lastConfirmed")
+        if isinstance(confirmed, dict):
+            phase = REPORT_PHASE_TEXT.get(confirmed.get("phase"), confirmed.get("phase") or "")
+            lines.append(
+                f"上次已确认：{phase} · 轮次 {confirmed.get('round')} · "
+                f"{_until(confirmed.get('occurredAtMs') or 0)} · 版本 v{confirmed.get('artifactVersion')} · "
+                f"策略 v{confirmed.get('policyVersion')}"
+            )
+        else:
+            lines.append("上次已确认：尚无已确认记录")
+        lines.append(
+            "核实：已核实来源与当前线程"
+            if detail.get("verified")
+            else "核实：" + (detail.get("verifyReason") or "来源或当前线程无法核实，仅生成本机候选方案，未授权")
+        )
+        lines.append("限制：" + (detail.get("limits") or ""))
+        return "\n".join(lines)
+
+    @staticmethod
+    def _report_state_text(view, detail):
+        parts = []
+        notice = view.get("notice") or ""
+        if notice:
+            parts.append(notice)
+        authored = view.get("authored") or []
+        if authored:
+            names = "；".join(
+                f"{a.get('short', '')}（话题 {a.get('topicShort', '')} · {a.get('modeText', '')} · "
+                f"{a.get('outboundText', '')} · 作者"
+                f"{'已参与' if a.get('authorState') == 'active' else (a.get('authorState') or '')}）"
+                for a in authored
+            )
+            parts.append("他人汇报（只读，不可在此提交或改约定）：" + names)
+        return "\n".join(parts)
+
+    def _report_fill_form(self, detail, todo):
+        self.report_loading = True
+        try:
+            target, outcomes, blockers = "", [], []
+            phase, basis = "progress", "result"
+            if todo:
+                target = todo.get("heading") or ""
+                for bullet in todo.get("bullets") or []:
+                    if bullet.startswith("阻塞："):
+                        blockers.append(bullet[3:])
+                    elif bullet.startswith("成果："):
+                        outcomes.append(bullet[3:])
+                if todo.get("phase") in ("started", "progress", "blocked", "terminal"):
+                    phase = todo["phase"]
+                if todo.get("terminalBasis") in ("result", "not_reproduced", "failed"):
+                    basis = todo["terminalBasis"]
+            self.reporttarget.setText(target)
+            self.reportoutcomes.setPlainText("\n".join(outcomes))
+            self.reportblockers.setPlainText("\n".join(blockers))
+            self._report_set_combo(self.reportphase, phase)
+            self._report_set_combo(self.reportbasis, basis)
+            self.reporttime.setText(self._report_time_text(todo))
+        finally:
+            self.report_loading = False
+
+    def _report_show_preview(self, todos):
+        todo = None
+        if todos:
+            pick = self.reporttodos.currentData()
+            todo = next((t for t in todos if t.get("artifactVersion") == pick), None)
+            if todo is None:
+                todo = next((t for t in todos if t.get("current")), None)
+        text = ""
+        if todo is not None:
+            text = todo.get("preview") or ""
+            if not text:
+                if todo.get("state") == "rejected":
+                    text = "该版本已拒发，无预览（不会自动重试）"
+                elif todo.get("cleared"):
+                    text = "未提交预览已清除，请重新保存"
+                else:
+                    text = "（此版本暂无预览）"
+        if self.reportpreview.toPlainText() != text:
+            self.reportpreview.setPlainText(text)
+
+    def _report_buttons(self, blocked):
+        view = self._report_view_now()
+        actions = view.get("actions") or {}
+        can_prepare = not blocked and bool(actions.get("can_prepare"))
+        self.reporttarget.setReadOnly(not can_prepare)
+        self.reportoutcomes.setReadOnly(not can_prepare)
+        self.reportblockers.setReadOnly(not can_prepare)
+        self.reportphase.setEnabled(can_prepare)
+        self.reportbasis.setEnabled(can_prepare and self.reportphase.currentData() == "terminal")
+        self.reportsave.setEnabled(can_prepare)
+        self.reportreject.setEnabled(not blocked and bool(actions.get("can_reject")))
+        self.reportconsent.setEnabled(not blocked and bool(actions.get("can_confirm")))
+        self.reportconfirm.setEnabled(
+            not blocked
+            and bool(actions.get("can_confirm"))
+            and self.reportconsent.isChecked()
+            and not self.report_dirty
+        )
+        self.reportreconcile.setEnabled(not blocked and bool(actions.get("can_reconcile")))
+        self.reportmode.setEnabled(not blocked and bool(actions.get("can_mode")))
+        self.reportmodeapply.setEnabled(not blocked and bool(actions.get("can_mode")))
+        self.reportplanconfirm.setEnabled(not blocked and bool(actions.get("can_confirm_plan")))
+        self.reportplanwithdraw.setEnabled(not blocked and bool(actions.get("can_withdraw_plan")))
+
+    def _report_form_changed(self, *args):
+        if self.filling or self.report_loading:
+            return
+        if (self.state or {}).get("protocol") != "v2":
+            return
+        self.report_dirty = True
+        self.reporttime.setText("更新时间：已修改，保存时更新为本机当前时间")
+        self._report_buttons(self._report_blocked())
+
+    def _report_consent_toggled(self, checked):
+        if self.filling or self.report_loading:
+            return
+        self._report_buttons(self._report_blocked())
+
+    def _render_report(self, state, bound, collab, busy):
+        view = state.get("report") if isinstance(state.get("report"), dict) else {}
+        show = bool(bound and collab and state.get("selected") and state.get("label"))
+        enabled = bool(view.get("enabled"))
+        self.reporttoggle.setVisible(show)
+        if not show:
+            self.reportbox.setVisible(False)
+            self.report_sig = None
+            self.report_key = None
+            return
+        blocked = self._report_blocked(state, busy)
+        actions = view.get("actions") or {}
+        self.reporttoggle.setText("关闭本房进展汇报" if enabled else "开启本房进展汇报")
+        self.reporttoggle.setEnabled(bool(actions.get("can_toggle")) and not blocked)
+        self.reportbox.setVisible(enabled)
+        if not enabled:
+            self.report_sig = None
+            self.report_key = None
+            return
+        rows = view.get("reports") or []
+        todos = view.get("todos") or []
+        detail = view.get("detail") or None
+        plan = view.get("plan") if isinstance(view.get("plan"), dict) else None
+        sel = view.get("selected")
+        sig = (
+            state.get("selected"),
+            sel,
+            view.get("notice"),
+            tuple(self._report_row_text(r) for r in rows),
+            tuple(self._report_todo_text(t) for t in todos),
+            plan.get("planId") if plan else None,
+            plan.get("expired") if plan else None,
+            plan.get("confirmable") if plan else None,
+        )
+        if sig != self.report_sig:
+            self.report_sig = sig
+            self.report_loading = True
+            try:
+                self.reportcombo.clear()
+                for row in rows:
+                    text = self._report_row_text(row)
+                    self.reportcombo.addItem(text, row["reportId"])
+                    self.reportcombo.setItemData(
+                        self.reportcombo.count() - 1, text, Qt.ItemDataRole.ToolTipRole
+                    )
+                idx = next((i for i, r in enumerate(rows) if r["reportId"] == sel), -1)
+                if idx >= 0:
+                    self.reportcombo.setCurrentIndex(idx)
+                keep = self.reporttodos.currentData()
+                self.reporttodos.clear()
+                for todo in todos:
+                    text = self._report_todo_text(todo)
+                    self.reporttodos.addItem(text, todo["artifactVersion"])
+                    self.reporttodos.setItemData(
+                        self.reporttodos.count() - 1, text, Qt.ItemDataRole.ToolTipRole
+                    )
+                cur_version = next(
+                    (t["artifactVersion"] for t in todos if t.get("current")), None
+                )
+                if cur_version != self.report_cur_version:
+                    # A new work version just became current: show it instead of an older todo.
+                    self.report_cur_version = cur_version
+                    pick = next((i for i, t in enumerate(todos) if t.get("current")), -1)
+                else:
+                    pick = next(
+                        (i for i, t in enumerate(todos) if t.get("artifactVersion") == keep), -1
+                    )
+                    if pick < 0:
+                        pick = next((i for i, t in enumerate(todos) if t.get("current")), -1)
+                if pick < 0 and todos:
+                    pick = 0
+                if pick >= 0:
+                    self.reporttodos.setCurrentIndex(pick)
+            finally:
+                self.report_loading = False
+        self.reportcombo.setEnabled(not blocked and bool(rows))
+        self.reporttodos.setEnabled(not blocked and bool(todos))
+        self.reportinfo.setText(self._report_info_text(view, detail))
+        self.reportstate.setText(self._report_state_text(view, detail))
+        if plan:
+            kind = "扩大自动分享" if plan.get("kind") == "widen_auto" else "含混指令（仅在网页处理）"
+            info = (
+                f"待确认方案 {plan.get('short')}：{kind} · 到期 {_until(plan.get('expiresAtMs') or 0)}"
+                " · 未确认前不会扩大自动分享，也不会自动发出确认"
+            )
+            if plan.get("expired"):
+                info += " · 方案已过期，请刷新后由本人重新选择"
+            self.reportplaninfo.setText(info)
+        else:
+            self.reportplaninfo.setText("")
+        for widget in (self.reportplaninfo, self.reportplanconfirm, self.reportplanwithdraw):
+            widget.setVisible(bool(plan))
+        current = next((t for t in todos if t.get("current")), None)
+        token = (
+            (state.get("selected"), sel, current["artifactVersion"], current.get("updatedAt"))
+            if current
+            else (state.get("selected"), sel, None, None)
+        )
+        if token != self.report_consent_token:
+            self.report_consent_token = token
+            self.reportconsent.blockSignals(True)
+            self.reportconsent.setChecked(False)
+            self.reportconsent.blockSignals(False)
+        if (
+            self.report_pending is not None
+            and current is not None
+            and self._report_todo_sig(current) == self.report_pending
+        ):
+            self.report_dirty = False
+            self.report_pending = None
+            self.reporttime.setText(self._report_time_text(current))
+        key = (state.get("selected"), sel)
+        if key != self.report_key:
+            self.report_key = key
+            self.report_dirty = False
+            self.report_pending = None
+            self._report_fill_form(detail, current)
+        self._report_show_preview(todos)
+        self._report_buttons(blocked)
+
+    def report_choice_changed(self, index):
+        if self.filling or self.report_loading:
+            return
+        if (self.state or {}).get("protocol") != "v2":
+            return
+        report_id = self.reportcombo.currentData()
+        if report_id and report_id != self._report_view_now().get("selected"):
+            self.ask("report_select", reportId=report_id)
+
+    def report_todo_changed(self, index):
+        if self.filling or self.report_loading:
+            return
+        self._report_show_preview(self._report_view_now().get("todos") or [])
+
+    def report_toggle(self):
+        state = self.state or {}
+        if not (state.get("selected") and state.get("label") and state.get("collab")):
+            return
+        self.ask("report_enable", on=not self._report_view_now().get("enabled"))
+
+    def report_save(self):
+        view = self._report_view_now()
+        report_id = view.get("selected")
+        if not report_id:
+            return
+        phase = self.reportphase.currentData() or "progress"
+        basis = self.reportbasis.currentData() if phase == "terminal" else None
+        self.report_dirty = True
+        self.report_pending = self._report_form_sig()
+        self.ask(
+            "report_prepare",
+            reportId=report_id,
+            target=self.reporttarget.text(),
+            phase=phase,
+            terminal_basis=basis,
+            outcomes=self.reportoutcomes.toPlainText(),
+            blockers=self.reportblockers.toPlainText(),
+        )
+
+    def report_confirm(self):
+        view = self._report_view_now()
+        report_id = view.get("selected")
+        current = self._report_current(view)
+        detail = view.get("detail") or {}
+        if not report_id or not current:
+            return
+        if not self.reportconsent.isChecked():
+            self.status.setText("请先勾选「我确认公开这一版摘要」")
+            return
+        audience = {"self": "仅自己", "room": "房间内可见", "group": "群内公开"}.get(
+            detail.get("effectiveAudience"), detail.get("effectiveAudience") or ""
+        )
+        body = (
+            f"将把本机待审摘要 v{current['artifactVersion']} 分享到约定范围：{audience}"
+            f"（{detail.get('outboundText') or ''}）。\n\n"
+            "摘要只含你手填的目标、阶段、成果、阻塞与更新时间，不含会话正文、路径或凭据。\n"
+            "只发送这一条；不改变汇报模式，也不会恢复长期自动推送。"
+        )
+        if not confirm(self, "确认分享这一条", body, "确认分享这一条"):
+            return
+        self.ask(
+            "report_confirm",
+            reportId=report_id,
+            artifactVersion=current["artifactVersion"],
+            consent=True,
+        )
+
+    def report_reject(self):
+        view = self._report_view_now()
+        report_id = view.get("selected")
+        current = self._report_current(view)
+        if not report_id or not current:
+            return
+        self.ask("report_reject", reportId=report_id, artifactVersion=current["artifactVersion"])
+
+    def report_mode_clicked(self, choice=None):
+        view = self._report_view_now()
+        report_id = view.get("selected")
+        if choice is None and self.reportmode.count():
+            choice = self.reportmode.currentData()
+        if not report_id or choice not in ("review", "final", "milestone", "live", "off"):
+            return
+        if choice == "off" and not confirm(
+            self,
+            "关闭汇报",
+            "关闭后将停止分享本约定的进展；不会暂停房间、绑定或正在进行的工作。\n\n"
+            "未提交的预览不再排队，待审元数据与已提交记录保留，重新开启后按最新约定恢复。",
+            "确认关闭汇报",
+        ):
+            return
+        self.ask("report_mode", reportId=report_id, choice=choice)
+
+    def report_reconcile(self):
+        report_id = self._report_view_now().get("selected")
+        if not report_id:
+            return
+        self.ask("report_reconcile", reportId=report_id)
+
+    def report_plan_confirm(self):
+        view = self._report_view_now()
+        report_id = view.get("selected")
+        plan = view.get("plan") if isinstance(view.get("plan"), dict) else None
+        if not report_id or not plan:
+            return
+        body = (
+            f"确认后将按方案 {plan.get('short')} 扩大自动分享范围。\n\n"
+            "只有你本人主动确认才会扩大；不影响其他汇报约定，也可在确认前撤回方案。"
+        )
+        if not confirm(self, "确认扩大", body, "确认扩大"):
+            return
+        self.ask("report_plan_confirm", reportId=report_id)
+
+    def report_plan_withdraw(self):
+        report_id = self._report_view_now().get("selected")
+        if not report_id:
+            return
+        self.ask("report_plan_withdraw", reportId=report_id)
+
     def render(self, state):
         self.state = state
         if state.get("protocol") == "v2":
@@ -1243,10 +1885,14 @@ class GroupPage(QDialog):
             self.topicswitch,
             self.inboxtoggle,
             self.inboxbox,
+            self.reporttoggle,
+            self.reportbox,
         ):
             w.setVisible(False)
         self.inbox_sig = None
         self.inbox_key = None
+        self.report_sig = None
+        self.report_key = None
         for w in (self.events, self.accept, self.cancel, self.unbind):
             w.setVisible(True)
         self.unbind.setText("解绑")

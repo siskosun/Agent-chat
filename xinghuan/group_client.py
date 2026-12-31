@@ -23,8 +23,36 @@ from .group_inbox import (
     reply_text,
     staged_until,
 )
+from .group_report import (
+    DECIDE_CODES,
+    DECIDE_REFUSAL_CODES,
+    REPORT_CHOICE,
+    REPORT_DECIDE_INTERVAL,
+    REPORT_INTERVAL,
+    REPORT_LIMITS,
+    REPORT_MODE_TEXT,
+    REPORT_OUTBOUND_TEXT,
+    REPORT_PHASES,
+    REPORT_RECEIPT_INTERVAL,
+    REPORT_TERMINAL_BASES,
+    REPORT_TRIGGER_TEXT,
+    SUBMIT_REFUSALS,
+    ReportBook,
+    build_summary,
+    can_submit,
+    cross_check_receipt,
+    manual_approval_allowed,
+    new_source_event_id,
+    parse_decide_result,
+    parse_receipt_query,
+    parse_report_view,
+    parse_submit_response,
+    render_preview,
+    validate_summary,
+    would_select,
+)
 from .group_turn import Draft, GroupTurn, Reason, Status, role_text, validate_job
-from .tea import Disconnected, Gone
+from .tea import Disconnected, Gone, Refused
 from .topic_binding import (
     AVAILABILITY,
     TopicBook,
@@ -69,6 +97,43 @@ TODO_OPS = (
     "todo_decide",
     "todo_reconcile",
 )
+REPORT_OPS = (
+    "report_enable",
+    "report_select",
+    "report_prepare",
+    "report_reject",
+    "report_confirm",
+    "report_mode",
+    "report_stop",
+    "report_plan_confirm",
+    "report_plan_withdraw",
+    "report_reconcile",
+)
+REPORT_QUEUE_KINDS = ("report_get", "report_submit", "report_receipt", "report_decide")
+REPORT_DEFAULT_VIEW = {
+    "enabled": False,
+    "available": True,
+    "selected": None,
+    "reports": [],
+    "detail": None,
+    "todos": [],
+    "preview": "",
+    "plan": None,
+    "authored": [],
+    "notice": "",
+    "limits": REPORT_LIMITS,
+    "actions": {
+        "can_toggle": False,
+        "can_prepare": False,
+        "can_confirm": False,
+        "can_reject": False,
+        "can_mode": False,
+        "can_stop": False,
+        "can_reconcile": False,
+        "can_confirm_plan": False,
+        "can_withdraw_plan": False,
+    },
+}
 COLLAB_ROW_KEYS = V2_AGENT_KEYS | {"displayName", "topicId", "availability", "lastSeenAt"}
 COLLAB_BIND_KEYS = frozenset(
     {
@@ -84,6 +149,46 @@ COLLAB_BIND_KEYS = frozenset(
     }
 )
 NO_PROFILE = frozenset({"profileId"})
+REPORT_SUBMIT_MESSAGES = {
+    "conflict": "同一提交编号内容不一致，保留原提交记录，请重新准备",
+    "stopped": "约定已停发，未发送",
+    "frozen": "约定已冻结（作者/群变更），未发送，请到网页核对",
+    "expired": "约定已到期，未发送",
+    "stale_policy": "汇报策略已变化",
+    "stale_event": "时间顺序已过期",
+    "invalid": "请求未通过服务端校验，未发送",
+    "forbidden": "无权提交该汇报约定，未发送",
+}
+REPORT_DECIDE_MESSAGES = {
+    "ok": "已调整汇报约定",
+    "stopped": "约定已停发（停止汇报不停止工作）",
+    "review_required": "已收紧为先预览：需本人逐条确认后才分享",
+    "replace_review": "已收紧为先预览：需本人逐条确认后才分享",
+    "frozen": "约定已冻结（作者/群变更），已停止自动外发，请到网页核对",
+    "confirm_required": "扩大自动分享需本人确认",
+    "confirmed": "已确认扩大",
+    "withdrawn": "已撤回待确认方案",
+    "revoked": "授权已变更，约定已停发",
+    "conflict": "同一请求编号内容不一致，请核对后重新调整",
+    "denied": "服务端不允许该操作，请核对当前状态",
+    "unauthorized": "服务端不允许该操作，请核对当前状态",
+    "stale_revision": "约定版本已变化，请刷新后重新确认",
+    "expired": "约定已到期或方案已过期，请刷新",
+    "no_pending": "没有待确认的方案，已刷新",
+    "invalid": "请求无效，请核对后重试",
+    "unavailable": "服务端未接受本次调整，请刷新后重新确认",
+    "forbidden": "房间已暂停、已结束或无权调整，本次调整被拒绝，请刷新后重试",
+    "not_found": "服务端未找到该汇报约定，请刷新后核对",
+    "group_changed": "群成员或基线已变化，请到网页核对约定",
+    "author_denied": "作者许可不满足，请到网页核对约定",
+    "task_denied": "任务归属不成立，请到网页核对约定",
+    "policy_denied": "房间策略收紧，不允许该调整，请到网页核对约定",
+}
+
+
+def problem_code(exc):
+    code = getattr(exc, "code", "")
+    return code if type(code) is str else ""
 
 
 def _valid_display(value):
@@ -410,7 +515,7 @@ class GroupClient:
     def command(self, op, **args):
         if self.protocol == "v2":
             return self.v2.command(op, **args)
-        check(op not in TOPIC_OPS and op not in TODO_OPS, "请先刷新房间")
+        check(op not in TOPIC_OPS and op not in TODO_OPS and op not in REPORT_OPS, "请先刷新房间")
         b = self.binding
         if op in ("mode", "bind", "unbind"):
             self.notice = ""
@@ -861,6 +966,15 @@ class AgentsClient:
         self.inbox_waiting = {}  # roomId -> waiting from the last room_inbox answer
         self.inbox_ambiguous = set()  # rooms where a job matched several todos (never guessed)
         self.todo_notes = {}  # binding key -> last todo message; survives idle poll resets
+        # C03 progress reports: sealed records plus memory-only timers and verification cache.
+        self.reports = ReportBook(self.store, self.now)
+        self.report_due = {}  # roomId -> next room_report_get (memory only)
+        self.report_receipt_due = {}  # roomId -> next receipt query sweep
+        self.report_decide_due = {}  # roomId -> next replay of an unsettled decision
+        self.report_sel = {}  # roomId -> selected reportId (presentation only)
+        self.report_notes = {}  # binding key -> last report message
+        self.report_verified = {}  # roomId -> {reportId: verification result}; never persisted
+        self.report_fresh = set()  # rooms whose report authorisation was re-read in this process
         self.restore()
 
     def restore(self):
@@ -872,6 +986,13 @@ class AgentsClient:
         self.todo_sel = {}
         self.inbox_waiting = {}
         self.inbox_ambiguous = set()
+        self.report_due = {}
+        self.report_receipt_due = {}
+        self.report_decide_due = {}
+        self.report_sel = {}
+        self.report_notes = {}
+        self.report_verified = {}
+        self.report_fresh = set()
         for b in self.bindings.values():
             b.pop("switch", None)
             b.pop("action", None)
@@ -911,15 +1032,42 @@ class AgentsClient:
                     self.inbox_due[room] = 0
                     self.receipt_due[room] = 0
                     self.decide_due[room] = 0
+                try:
+                    rrec = self.reports.room(ident, room)
+                except Problem:
+                    rrec = None
+                if rrec and rrec.get("enabled") and rrec.get("available", True):
+                    # First tick after a restart re-reads authorisation, then re-queries
+                    # every unresolved submission by its original key. No new auto submit.
+                    self.report_due[room] = 0
+                    self.report_receipt_due[room] = 0
+                    self.report_decide_due[room] = 0
 
     def active(self):
-        return bool(self.bindings or self.pending or self.queue)
+        return bool(self.bindings or self.pending or self.queue or self._reports_active())
+
+    def _reports_active(self):
+        for b in self.bindings.values():
+            ident, room = b.get("identity"), b.get("roomId")
+            if not (b.get("collab") and isinstance(ident, list) and len(ident) == 3 and room):
+                continue
+            try:
+                if self.reports.room(ident, room).get("enabled"):
+                    return True
+            except Problem:
+                continue
+        return False
 
     def reset(self, message=""):
         idents = []
         for b in self.bindings.values():
             ident = b.get("identity")
-            if b.get("collab") and isinstance(ident, list) and len(ident) == 3 and ident not in idents:
+            if (
+                b.get("collab")
+                and isinstance(ident, list)
+                and len(ident) == 3
+                and ident not in idents
+            ):
                 idents.append(list(ident))
         if self.bindings:
             for b in self.bindings.values():
@@ -933,6 +1081,10 @@ class AgentsClient:
             # Device revoked: clear every private draft, keep submitted ledger keys.
             try:
                 self.inbox.revoke(ident)
+            except Problem:
+                pass
+            try:
+                self.reports.revoke(ident)
             except Problem:
                 pass
         self.queue = []
@@ -950,6 +1102,13 @@ class AgentsClient:
         self.inbox_waiting = {}
         self.inbox_ambiguous = set()
         self.todo_notes = {}
+        self.report_due = {}
+        self.report_receipt_due = {}
+        self.report_decide_due = {}
+        self.report_sel = {}
+        self.report_notes = {}
+        self.report_verified = {}
+        self.report_fresh = set()
         self.message = message
         self.notice = ""
         self.retry = self.due = 0
@@ -1074,6 +1233,37 @@ class AgentsClient:
         self.inbox_ambiguous.discard(room)
         for k in [k for k, x in self.bindings.items() if x.get("roomId") == room]:
             self.todo_notes.pop(k, None)
+        self._report_forget(b)
+
+    def _report_forget(self, b):
+        """A binding left this device: stop report scheduling, keep metadata and keys."""
+        ident, room = b.get("identity"), b.get("roomId")
+        if not (b.get("collab") and isinstance(ident, list) and len(ident) == 3 and room):
+            return
+        self.report_due.pop(room, None)
+        self.report_receipt_due.pop(room, None)
+        self.report_decide_due.pop(room, None)
+        self.report_sel.pop(room, None)
+        self.report_verified.pop(room, None)
+        self.report_fresh.discard(room)
+        for k in [k for k, x in self.bindings.items() if x.get("roomId") == room]:
+            self.report_notes.pop(k, None)
+        others = [
+            x
+            for x in self.bindings.values()
+            if x is not b
+            and x.get("roomId") == room
+            and x.get("collab")
+            and x.get("identity") == ident
+        ]
+        if not others:
+            # No remaining binding of this identity in the room: turn reporting off locally.
+            try:
+                with self.store.group_write():
+                    if self.store.group_state("report_room", [*ident, room]) is not None:
+                        self.reports.put_room_unlocked(ident, room, enabled=False)
+            except Problem:
+                pass
 
     def _drop(self, b, message=""):
         """Forget one binding locally; its scoped job fence stays so no stale draft can leave."""
@@ -1399,6 +1589,7 @@ class AgentsClient:
         if self.now() < self.due:
             return
         self._schedule_inbox()
+        self._schedule_reports()
         if self.queue:
             item = self.queue.pop(0)
             if item["kind"] == "list":
@@ -1417,6 +1608,34 @@ class AgentsClient:
                 )
             elif item["kind"] == "decide":
                 self._send_decide(item)
+            elif item["kind"] == "report_get":
+                self._submit(
+                    "room_report_get",
+                    {"roomId": item["roomId"], "agentsV2": True, "collabV1": True},
+                    {"kind": "report_get", "roomId": item["roomId"], "quiet": True},
+                )
+            elif item["kind"] == "report_receipt":
+                self._submit(
+                    "room_report_receipt",
+                    {
+                        "roomId": item["roomId"],
+                        "agentsV2": True,
+                        "collabV1": True,
+                        "reportId": item["reportId"],
+                        "sourceEventId": item["sourceEventId"],
+                    },
+                    {
+                        "kind": "report_receipt",
+                        "roomId": item["roomId"],
+                        "reportId": item["reportId"],
+                        "sourceEventId": item["sourceEventId"],
+                        "quiet": True,
+                    },
+                )
+            elif item["kind"] == "report_submit":
+                self._send_report_submit(item)
+            elif item["kind"] == "report_decide":
+                self._send_report_decide(item)
             elif item["kind"] == "receipt":
                 self._submit(
                     "room_receipt",
@@ -1540,6 +1759,10 @@ class AgentsClient:
                             ctx.get("roomId"),
                             "提交响应与本地记录不一致，已停止重发，请核对公开记录",
                         )
+                elif ctx.get("kind") in REPORT_QUEUE_KINDS:
+                    # The answer could not be parsed or cross-checked: stay conservative,
+                    # keep the original key and never resend or settle as a refusal.
+                    self._report_unknown_response(op, ctx, exc)
                 else:
                     self._failed(op, ctx, exc)
                 return
@@ -1548,11 +1771,15 @@ class AgentsClient:
             self.g.turn.reasons.append(Reason.AUTH)
             self.g.reset("设备授权已失效")
             self.tea.save({})
-        except (Offline, OSError):
+        except (Offline, OSError) as exc:
             self.retry = min(30, self.retry * 2 or 3)
             self.due = self.now() + self.retry
             kind = ctx.get("kind")
-            if kind == "decide":
+            if kind in REPORT_QUEUE_KINDS:
+                # Report calls classify transport uncertainty per op (submit/decide unknown,
+                # receipt/get only back off) and never resend with a new key.
+                self._report_failed(op, ctx, exc)
+            elif kind == "decide":
                 # Transport uncertainty: keep the exact request id and payload for replay.
                 self._decide_unknown(ctx)
             elif kind == "inbox":
@@ -1716,6 +1943,8 @@ class AgentsClient:
             self._inbox_failed(ctx, exc)
         elif kind == "receipt":
             self._receipt_failed(ctx, exc)
+        elif kind in REPORT_QUEUE_KINDS:
+            self._report_failed(op, ctx, exc)
 
     def _remove(self, b, message=""):
         key = b["key"]
@@ -1755,6 +1984,14 @@ class AgentsClient:
             self._handle_decide(data, ctx)
         elif kind == "receipt":
             self._handle_receipt(data, ctx)
+        elif kind == "report_get":
+            self._handle_report_get(data, ctx)
+        elif kind == "report_submit":
+            self._handle_report_submit(data, ctx)
+        elif kind == "report_receipt":
+            self._handle_report_receipt(data, ctx)
+        elif kind == "report_decide":
+            self._handle_report_decide(data, ctx)
 
     def _handle_list(self, data):
         rooms = data.get("rooms")
@@ -2192,6 +2429,7 @@ class AgentsClient:
             return
         if b.get("collab"):
             self._inbox_room_sync(b, state, rev)
+            self._report_room_sync(b, state, rev)
         if state == "active" and job is not None:
             check(
                 isinstance(job, dict)
@@ -2414,6 +2652,26 @@ class AgentsClient:
             return self._todo_decide(args)
         if op == "todo_reconcile":
             return self._todo_reconcile(args)
+        if op == "report_enable":
+            return self._report_enable(args)
+        if op == "report_select":
+            return self._report_select(args)
+        if op == "report_prepare":
+            return self._report_prepare(args)
+        if op == "report_reject":
+            return self._report_reject(args)
+        if op == "report_confirm":
+            return self._report_confirm(args)
+        if op == "report_mode":
+            return self._report_mode(args)
+        if op == "report_stop":
+            return self._report_mode(dict(args, choice="off"))
+        if op == "report_plan_confirm":
+            return self._report_plan(args, "confirm")
+        if op == "report_plan_withdraw":
+            return self._report_plan(args, "withdraw")
+        if op == "report_reconcile":
+            return self._report_reconcile(args)
         if op in ("accept", "decline"):
             b = self._find(args.get("agentId"))
             if b is None and args.get("agentId") is None:
@@ -3372,6 +3630,34 @@ class AgentsClient:
         if state == "paused":
             self._clear_auto_once(room=room_id)
 
+    def _report_room_sync(self, b, state, rev):
+        ident, room_id = b.get("identity"), b.get("roomId")
+        if not (isinstance(ident, list) and len(ident) == 3 and room_id):
+            return
+        try:
+            rec = self.reports.room(ident, room_id)
+            if not rec.get("enabled"):
+                return
+            fields = {"state": state, "revision": max(rec.get("revision") or 0, rev)}
+            if b.get("label"):
+                fields["label"] = b["label"]
+            if b.get("expiresAtMs"):
+                fields["expiresAtMs"] = b["expiresAtMs"]
+            with self.store.group_write():
+                self.reports.put_room_unlocked(ident, room_id, **fields)
+        except Problem:
+            return
+
+    def _report_room_state(self, identity, room):
+        """Latest known room state: the report room snapshot wins over the plain room list."""
+        try:
+            rec = self.reports.room(identity, room)
+            if rec.get("state") in ("active", "paused", "ended"):
+                return rec["state"]
+        except Problem:
+            pass
+        return next((r.get("state") for r in self.rooms if r["roomId"] == room), None)
+
     def _inbox_revision_changed(self, b, rev):
         ident, room_id = b.get("identity"), b.get("roomId")
         if not (isinstance(ident, list) and len(ident) == 3 and room_id):
@@ -4305,6 +4591,1754 @@ class AgentsClient:
         self._queue_decide(identity, room_id, request_id)
         self._inbox_note_room(room_id, "正在用原提交编号核对结果（不会换号补发）", b=b)
 
+    # -- progress reports (C03) ------------------------------------------------
+
+    def _report_note_room(self, room_id, message, notice="", b=None):
+        b = b or next(
+            (x for x in self.bindings.values() if x.get("roomId") == room_id and x.get("collab")),
+            None,
+        )
+        if b is not None:
+            self._note(b["key"], message=message, notice=notice, todo=True)
+            if message:
+                self.todo_notes[b["key"]] = message
+                self.report_notes[b["key"]] = message
+            else:
+                self.todo_notes.pop(b["key"], None)
+                self.report_notes.pop(b["key"], None)
+        else:
+            self.message = message
+
+    def _report_secrets(self, b, info):
+        secrets = []
+        ident = b.get("identity") if isinstance(b.get("identity"), list) else []
+        values = [info.get("tid"), info.get("anchor"), *ident[1:]]
+        if isinstance(self.tea.config, dict):
+            values.append(self.tea.config.get("secret"))
+        for value in values:
+            if type(value) is str and len(value) >= 4:
+                secrets.append(value)
+        return tuple(secrets)
+
+    def _report_verify(self, b, report):
+        """Re-check that the report belongs to this device's bound topic and live thread."""
+        info = {
+            "verified": False,
+            "kind": "source",
+            "reason": "来源或当前线程无法核实，仅生成本机候选方案，未授权",
+            "title": "",
+            "tid": "",
+            "anchor": "",
+            "topicId": "",
+        }
+        if not isinstance(report, dict):
+            return info
+        ident, room = b.get("identity"), b.get("roomId")
+        agent_id = b.get("agentId")
+        info["topicId"] = report.get("topicId") or ""
+        if not (isinstance(ident, list) and len(ident) == 3 and room and agent_id):
+            return info
+        # 1. Only an owner report bound to this device's own agent can be verified here.
+        if not report.get("agentId") or report["agentId"] != agent_id:
+            return info
+        # 2. The topic record must exist, be unexpired and still own its thread.
+        try:
+            rec = self.book.get(ident, room, agent_id, report["topicId"], clean=False)
+        except Problem:
+            rec = None
+        if not rec:
+            return info
+        info["tid"], info["anchor"] = rec["tid"], rec["anchor"]
+        key = [*ident, room, agent_id, report["topicId"]]
+        if self.store.group_state("thread_topic", rec["tid"]) != key:
+            return info
+        # 3. The current Codex thread must still be readable as a desktop thread.
+        try:
+            title, turns = self.g.engine.client.snapshot(rec["tid"])
+        except Offline:
+            info.update(kind="offline", reason="当前线程暂时无法核实，请稍后重试")
+            return info
+        except (Problem, OSError, KeyError, TypeError, ValueError):
+            return info
+        if not (
+            isinstance(turns, list)
+            and turns
+            and isinstance(turns[0], dict)
+            and turns[0].get("status") == "completed"
+            and valid_id(turns[0].get("id"))
+        ):
+            return info
+        info.update(
+            verified=True,
+            kind="ok",
+            reason="",
+            title=title if type(title) is str else "",
+        )
+        return info
+
+    def _report_cache_verify(self, room_id, report_id, info):
+        self.report_verified.setdefault(room_id, {})[report_id] = dict(info)
+
+    def _report_events(self, identity, room_id, report_id):
+        out = []
+        try:
+            for sid in self.reports.events(identity, room_id, report_id):
+                ev = self.reports.event(identity, room_id, report_id, sid)
+                if ev is not None:
+                    out.append(ev)
+        except Problem:
+            pass
+        return out
+
+    @staticmethod
+    def _report_event_open(ev):
+        state = ev.get("state")
+        if state not in ("sending", "unknown", "accepted") or ev.get("notFound"):
+            return False
+        # A write-ahead `sending` row not yet handed to the transport is still queued,
+        # not an uncertain submission: never query a receipt for it.
+        return state != "sending" or bool(ev.get("attempts"))
+
+    @staticmethod
+    def _report_event_queryable(ev):
+        state = ev.get("state")
+        if state == "sending":
+            return bool(ev.get("attempts"))
+        return state in ("unknown", "accepted", "quarantined")
+
+    def _report_decides(self, identity, room_id, report_id):
+        out = []
+        try:
+            for request_id in self.reports.decides(identity, room_id, report_id):
+                led = self.reports.decide(identity, room_id, report_id, request_id)
+                if led is not None:
+                    out.append(led)
+        except Problem:
+            pass
+        return out
+
+    def _report_report_ids(self, identity, room_id):
+        try:
+            return [rid for rid, _ in self.reports.states(identity, room_id)]
+        except Problem:
+            return []
+
+    def _report_unsettled_decides(self, identity, room_id, report_id=None):
+        out = []
+        ids = [report_id] if report_id else self._report_report_ids(identity, room_id)
+        for rid in ids:
+            if not rid:
+                continue
+            for led in self._report_decides(identity, room_id, rid):
+                if led.get("state") in ("sending", "unknown"):
+                    out.append((rid, led))
+        return out
+
+    def _report_pending_stop(self, identity, room_id, report_id):
+        return any(
+            led.get("decision") == "stop" and led.get("state") != "settled"
+            for led in self._report_decides(identity, room_id, report_id)
+        )
+
+    def _report_unresolved(self, identity, room_id):
+        out = []
+        for rid in self._report_report_ids(identity, room_id):
+            for ev in self._report_events(identity, room_id, rid):
+                if self._report_event_open(ev):
+                    out.append((rid, ev["sourceEventId"]))
+        return sorted(out)
+
+    # -- report scheduling -----------------------------------------------------
+
+    def _queue_report_get(self, room_id):
+        if any(q.get("kind") == "report_get" and q.get("roomId") == room_id for q in self.queue):
+            return
+        ctx = self.pending[1] if self.pending else {}
+        if ctx.get("kind") == "report_get" and ctx.get("roomId") == room_id:
+            return
+        self.queue.append({"kind": "report_get", "roomId": room_id, "quiet": True})
+
+    def _queue_report_receipt(self, room_id, report_id, source_event_id):
+        if any(
+            q.get("kind") == "report_receipt"
+            and q.get("reportId") == report_id
+            and q.get("sourceEventId") == source_event_id
+            for q in self.queue
+        ):
+            return
+        ctx = self.pending[1] if self.pending else {}
+        if (
+            ctx.get("kind") == "report_receipt"
+            and ctx.get("reportId") == report_id
+            and ctx.get("sourceEventId") == source_event_id
+        ):
+            return
+        self.queue.append(
+            {
+                "kind": "report_receipt",
+                "roomId": room_id,
+                "reportId": report_id,
+                "sourceEventId": source_event_id,
+                "quiet": True,
+            }
+        )
+
+    def _queue_report_submit(self, identity, room_id, report_id, source_event_id):
+        if any(
+            q.get("kind") == "report_submit" and q.get("sourceEventId") == source_event_id
+            for q in self.queue
+        ):
+            return
+        ctx = self.pending[1] if self.pending else {}
+        if ctx.get("kind") == "report_submit" and ctx.get("sourceEventId") == source_event_id:
+            return
+        self.queue.insert(
+            0,
+            {
+                "kind": "report_submit",
+                "roomId": room_id,
+                "reportId": report_id,
+                "sourceEventId": source_event_id,
+                "identity": list(identity),
+                "quiet": False,
+            },
+        )
+
+    def _queue_report_decide(self, identity, room_id, report_id, request_id, front=True):
+        self.report_decide_due[room_id] = self.now() + REPORT_DECIDE_INTERVAL
+        if any(q.get("kind") == "report_decide" and q.get("requestId") == request_id for q in self.queue):
+            return
+        ctx = self.pending[1] if self.pending else {}
+        if ctx.get("kind") == "report_decide" and ctx.get("requestId") == request_id:
+            return
+        item = {
+            "kind": "report_decide",
+            "roomId": room_id,
+            "reportId": report_id,
+            "requestId": request_id,
+            "identity": list(identity),
+            "quiet": False,
+        }
+        # Owner commands go first; restart/scheduled replays queue behind the authorization
+        # read and receipt checks so the order is always get -> receipt -> decide.
+        if front:
+            self.queue.insert(0, item)
+        else:
+            self.queue.append(item)
+
+    def _schedule_reports(self):
+        now = self.now()
+        for b in self.bindings.values():
+            if not (b.get("collab") and b.get("identity") and b.get("roomId") and b.get("agentId")):
+                continue
+            if b.get("pending") or b.get("stop"):
+                continue
+            ident, room = b["identity"], b["roomId"]
+            try:
+                rec = self.reports.room(ident, room)
+            except Problem:
+                continue
+            if not (rec.get("enabled") and rec.get("available", True)):
+                continue
+            if now >= self.report_due.get(room, 0):
+                self.report_due[room] = now + REPORT_INTERVAL
+                self._queue_report_get(room)
+            if now >= self.report_receipt_due.get(room, 0):
+                unresolved = self._report_unresolved(ident, room)
+                if unresolved:
+                    rid, sid = unresolved[0]
+                    self._queue_report_receipt(room, rid, sid)
+                    self.report_receipt_due[room] = now + REPORT_RECEIPT_INTERVAL
+            if now >= self.report_decide_due.get(room, 0):
+                ledgers = self._report_unsettled_decides(ident, room)
+                if ledgers:
+                    rid, led = ledgers[0]
+                    self._queue_report_decide(ident, room, rid, led["requestId"], front=False)
+
+    # -- report transport ------------------------------------------------------
+
+    def _send_report_submit(self, item):
+        identity, room = item.get("identity"), item.get("roomId")
+        rid, sid = item.get("reportId"), item.get("sourceEventId")
+        if not (isinstance(identity, list) and len(identity) == 3 and room and rid and sid):
+            return
+        try:
+            ev = self.reports.event(identity, room, rid, sid)
+            rec = self.reports.room(identity, room)
+        except Problem:
+            return
+        if ev is None or ev.get("state") not in ("sending", "unknown"):
+            return
+        if not (rec.get("enabled") and rec.get("available", True)):
+            return
+        payload = ev.get("payload")
+        if not isinstance(payload, dict):
+            return
+        fields = {"roomId": room, "agentsV2": True, "collabV1": True}
+        for name in (
+            "reportId",
+            "sourceEventId",
+            "policyVersion",
+            "phase",
+            "terminalBasis",
+            "artifactVersion",
+            "occurredAt",
+            "summary",
+            "manualApproval",
+        ):
+            if name in payload:
+                fields[name] = payload[name]
+        now = self.now()
+        try:
+            with self.store.group_write():
+                ev2 = self.reports.event(identity, room, rid, sid)
+                if ev2 is None or ev2.get("state") not in ("sending", "unknown"):
+                    return
+                ev2["attempts"] = int(ev2.get("attempts") or 0) + 1
+                ev2["at"] = now
+                ev2["state"] = "sending"
+                ev2.pop("notFound", None)
+                self.reports.put_event_unlocked(identity, room, rid, ev2)
+        except Problem:
+            return
+        ctx = {
+            "kind": "report_submit",
+            "roomId": room,
+            "reportId": rid,
+            "sourceEventId": sid,
+            "identity": list(identity),
+            "quiet": False,
+        }
+        self._submit("room_report_submit", fields, ctx)
+
+    def _send_report_decide(self, item):
+        identity, room = item.get("identity"), item.get("roomId")
+        rid, request_id = item.get("reportId"), item.get("requestId")
+        if not (isinstance(identity, list) and len(identity) == 3 and room and rid and request_id):
+            return
+        try:
+            led = self.reports.decide(identity, room, rid, request_id)
+            rec = self.reports.room(identity, room)
+        except Problem:
+            return
+        if led is None or led.get("state") not in ("sending", "unknown"):
+            return
+        if not (rec.get("enabled") and rec.get("available", True)):
+            return
+        fields = dict(led.get("fields") or {})
+        if not fields:
+            return
+        ctx = {
+            "kind": "report_decide",
+            "roomId": room,
+            "reportId": rid,
+            "requestId": request_id,
+            "identity": list(identity),
+            "quiet": False,
+        }
+        self._submit("room_report_decide", fields, ctx)
+
+    # -- report handlers -------------------------------------------------------
+
+    def _handle_report_get(self, data, ctx):
+        room_id = ctx["roomId"]
+        identity, b = self._todo_identity_for(room_id)
+        check(identity is not None, "汇报身份无效")
+        view = parse_report_view(data)
+        now = self.now()
+        with self.store.group_write():
+            rec = self.reports.room(identity, room_id)
+            if not rec.get("enabled"):
+                return
+            self.reports.put_room_unlocked(
+                identity,
+                room_id,
+                available=True,
+                known=[r["reportId"] for r in view["reports"]],
+                authored=view["authored"],
+                seenAt=now,
+            )
+            for row in view["reports"]:
+                self.reports.put_state_unlocked(identity, room_id, row["reportId"], row, now)
+        self.report_fresh.add(room_id)
+        self.report_due[room_id] = now + REPORT_INTERVAL
+        if b is not None:
+            cache = self.report_verified.setdefault(room_id, {})
+            for row in view["reports"]:
+                cache[row["reportId"]] = self._report_verify(b, row)
+
+    def _settle_report_event(self, identity, room, rid, sid, state=None, receipt=None):
+        """Write one strict settlement for a submission ledger; never downgrades delivered."""
+        now = self.now()
+        new_state = state
+        if receipt is not None:
+            st = receipt.get("state")
+            if st == "delivered":
+                new_state = "delivered"
+            elif st in ("pending", "merged"):
+                new_state = "accepted"
+            elif st == "cancelled":
+                new_state = "cancelled"
+            elif st == "uncertain" or receipt.get("needsCheck"):
+                new_state = "quarantined"
+            else:
+                new_state = "unknown"
+        changed = False
+        try:
+            with self.store.group_write():
+                ev = self.reports.event(identity, room, rid, sid)
+                if ev is None:
+                    return False
+                if ev.get("state") == "delivered" and new_state != "delivered":
+                    return False
+                old = ev.get("state")
+                ev["state"] = new_state
+                ev["at"] = now
+                ev.pop("notFound", None)
+                if receipt is not None:
+                    ev["receipt"] = deepcopy(receipt)
+                self.reports.put_event_unlocked(identity, room, rid, ev)
+                arts = self.reports.artifacts(identity, room, rid)
+                fields = {}
+                last = max(int(arts.get("lastArtifactVersion") or 0), int(ev.get("artifactVersion") or 0))
+                if last != arts.get("lastArtifactVersion"):
+                    fields["lastArtifactVersion"] = last
+                if new_state == "delivered":
+                    snap = (receipt or {}).get("snapshot")
+                    if isinstance(snap, dict) and arts.get("lastConfirmed") != snap:
+                        fields["lastConfirmed"] = deepcopy(snap)
+                    todo = self.reports.todo(identity, room, rid, ev["artifactVersion"])
+                    if todo is not None and todo.get("state") != "sent":
+                        self.reports.put_todo_unlocked(
+                            identity, room, rid, dict(todo, state="sent", updatedAt=now)
+                        )
+                if new_state == "quarantined" and not arts.get("quarantine"):
+                    fields["quarantine"] = True
+                if fields:
+                    self.reports.put_artifacts_unlocked(identity, room, rid, **fields)
+                changed = old != new_state
+        except Problem:
+            return False
+        return changed
+
+    @staticmethod
+    def _receipt_text(receipt):
+        if receipt is None:
+            return ""
+        st = receipt.get("state")
+        if st == "delivered":
+            return "已送达并确认公开"
+        if st in ("pending", "merged"):
+            return "已提交，等待送达（不会重复发送）"
+        if st == "cancelled":
+            return "原提交已取消（未送达）"
+        if st == "uncertain" or receipt.get("needsCheck"):
+            return "回执不明，需人工核对原提交；本汇报已暂停自动外发"
+        return "提交结果待核对"
+
+    def _handle_report_submit(self, data, ctx):
+        identity, room = ctx.get("identity"), ctx.get("roomId")
+        rid, sid = ctx.get("reportId"), ctx.get("sourceEventId")
+        if not identity:
+            identity, _ = self._todo_identity_for(room)
+        check(isinstance(identity, list) and len(identity) == 3 and room and rid and sid, "汇报身份无效")
+        try:
+            ev = self.reports.event(identity, room, rid, sid)
+        except Problem:
+            return
+        if ev is None:
+            return
+        resp = parse_submit_response(data)
+        payload = ev.get("payload") or {}
+        code, outcome, receipt = resp["code"], resp["outcome"], resp["receipt"]
+        if code == "review":
+            # C02 answers `review` before any write: nothing was stored server-side, so the
+            # content goes back to the owner's local review ledger (never auto-resent) and
+            # the policy is re-read so a later explicit confirmation carries manualApproval.
+            self._settle_report_event(identity, room, rid, sid, state="review")
+            self._report_note_room(
+                room, "服务端要求先预览，本条已退回本机待审（未发送），请本人确认后分享"
+            )
+            self.report_due[room] = 0
+            self._queue_report_get(room)
+            return
+        if outcome == "not_selected":
+            self._settle_report_event(identity, room, rid, sid, state="not_selected")
+            self._report_note_room(room, "当前模式或触发未选择此阶段，未发送")
+            return
+        check(isinstance(receipt, dict), "汇报提交响应格式错误")
+        cross_check_receipt(receipt, rid, sid)
+        check(
+            receipt["artifactVersion"] == payload.get("artifactVersion")
+            and receipt["policyVersion"] == payload.get("policyVersion")
+            and receipt["phase"] == payload.get("phase")
+            and receipt.get("terminalBasis") == payload.get("terminalBasis"),
+            "汇报回执与本地记录不一致",
+        )
+        changed = self._settle_report_event(identity, room, rid, sid, state=None, receipt=receipt)
+        if not changed:
+            return
+        if outcome == "terminal_exists" or receipt.get("state") in ("pending", "merged"):
+            self.report_receipt_due[room] = self.now() + REPORT_RECEIPT_INTERVAL
+        if outcome == "terminal_exists":
+            text = (
+                "已有终态结论且已送达，未重复发送"
+                if receipt["state"] == "delivered"
+                else "已有终态记录，未重复发送"
+            )
+        elif outcome == "replayed":
+            text = "原提交已回放，未重复发送"
+        else:
+            text = self._receipt_text(receipt)
+        self._report_note_room(room, text)
+
+    def _handle_report_receipt(self, data, ctx):
+        room, rid, sid = ctx["roomId"], ctx["reportId"], ctx["sourceEventId"]
+        identity, _ = self._todo_identity_for(room, ctx.get("key"))
+        check(identity is not None, "汇报身份无效")
+        view = parse_receipt_query(data)
+        check(
+            view["roomId"] == room and view["reportId"] == rid and view["sourceEventId"] == sid,
+            "汇报回执与本地记录不一致",
+        )
+        try:
+            ev = self.reports.event(identity, room, rid, sid)
+        except Problem:
+            return
+        if ev is None:
+            return
+        payload = ev.get("payload") or {}
+        now = self.now()
+        state = view["state"]
+        if state == "none":
+            if ev.get("state") != "delivered":
+                with self.store.group_write():
+                    ev2 = self.reports.event(identity, room, rid, sid)
+                    if ev2 is not None and ev2.get("state") != "delivered":
+                        ev2.update(state="unknown", notFound=True, at=now)
+                        self.reports.put_event_unlocked(identity, room, rid, ev2)
+                self._report_note_room(
+                    room, "原提交未入库，未自动重发；可点击「核对原提交」或重新确认后原样重放"
+                )
+            self.report_receipt_due[room] = now + REPORT_RECEIPT_INTERVAL
+            return
+        receipt = {k: v for k, v in view.items() if k != "roomId"}
+        cross_check_receipt(receipt, rid, sid)
+        check(
+            receipt["artifactVersion"] == payload.get("artifactVersion")
+            and receipt["policyVersion"] == payload.get("policyVersion")
+            and receipt["phase"] == payload.get("phase")
+            and receipt.get("terminalBasis") == payload.get("terminalBasis"),
+            "汇报回执与本地记录不一致",
+        )
+        changed = self._settle_report_event(identity, room, rid, sid, state=None, receipt=receipt)
+        if changed:
+            self._report_note_room(room, self._receipt_text(receipt))
+        self.report_receipt_due[room] = now + REPORT_RECEIPT_INTERVAL
+
+    def _handle_report_decide(self, data, ctx):
+        identity = ctx.get("identity")
+        room, rid, request_id = ctx.get("roomId"), ctx.get("reportId"), ctx.get("requestId")
+        if not identity:
+            identity, _ = self._todo_identity_for(room)
+        if not (isinstance(identity, list) and len(identity) == 3 and room and rid and request_id):
+            return
+        try:
+            led = self.reports.decide(identity, room, rid, request_id)
+        except Problem:
+            return
+        if led is None:
+            return
+        result = parse_decide_result(data)
+        check(result.get("reportId") in (None, rid), "汇报决策响应与本地记录不一致")
+        now = self.now()
+        code = result["code"]
+        summary = {
+            k: deepcopy(result[k])
+            for k in (
+                "code",
+                "outcome",
+                "policyVersion",
+                "publication",
+                "pending",
+                "state",
+                "mode",
+                "audience",
+                "trigger",
+                "expiresAtMs",
+                "effectiveExpiresAtMs",
+                "topicId",
+            )
+            if k in result
+        }
+        with self.store.group_write():
+            led2 = self.reports.decide(identity, room, rid, request_id)
+            if led2 is None:
+                return
+            led2.update(state="settled", result=summary, at=now)
+            self.reports.put_decide_unlocked(identity, room, rid, led2)
+            st = self.reports.state(identity, room, rid)
+            if st:
+                report = dict(st["report"])
+                for name in (
+                    "policyVersion",
+                    "publication",
+                    "state",
+                    "mode",
+                    "audience",
+                    "trigger",
+                    "expiresAtMs",
+                    "effectiveExpiresAtMs",
+                    "topicId",
+                ):
+                    if name in result:
+                        report[name] = deepcopy(result[name])
+                if "pending" in result:
+                    report["pending"] = deepcopy(result["pending"])
+                elif code in (
+                    "ok",
+                    "stopped",
+                    "confirmed",
+                    "withdrawn",
+                    "frozen",
+                    "revoked",
+                    "review_required",
+                    "replace_review",
+                ):
+                    report.pop("pending", None)
+                self.reports.put_state_unlocked(identity, room, rid, report, now)
+        message = REPORT_DECIDE_MESSAGES.get(code, "汇报约定已更新")
+        if code == "ok" and led.get("decision") == "stop":
+            message = "已关闭该汇报约定（停止汇报不停止工作）"
+        if code == "ok" and led.get("decision") == "withdraw":
+            message = "已撤回待确认方案"
+        self._report_note_room(room, message)
+        self.report_due[room] = 0
+        self._queue_report_get(room)
+
+    def _report_unknown_response(self, op, ctx, exc):
+        """A 2xx answer could not be parsed or cross-checked: stay conservative."""
+        kind, room = ctx.get("kind"), ctx.get("roomId")
+        if kind == "report_get":
+            if room:
+                self.report_due[room] = self.now() + REPORT_INTERVAL
+                self._report_note_room(room, "汇报响应格式异常，稍后重试")
+            return
+        if kind == "report_receipt":
+            if room:
+                self.report_receipt_due[room] = self.now() + REPORT_RECEIPT_INTERVAL
+            return
+        identity, rid = ctx.get("identity"), ctx.get("reportId")
+        if not identity:
+            identity, _ = self._todo_identity_for(room)
+        if not (isinstance(identity, list) and len(identity) == 3 and room and rid):
+            return
+        now = self.now()
+        if kind == "report_submit":
+            sid = ctx.get("sourceEventId")
+            try:
+                with self.store.group_write():
+                    ev = self.reports.event(identity, room, rid, sid)
+                    if ev is not None and ev.get("state") != "delivered":
+                        ev.update(state="unknown", at=now)
+                        self.reports.put_event_unlocked(identity, room, rid, ev)
+            except Problem:
+                return
+            self.report_receipt_due[room] = now
+            self._report_note_room(
+                room, "提交响应与本地记录不一致，已停止重发，只按原提交编号核对"
+            )
+        elif kind == "report_decide":
+            request_id = ctx.get("requestId")
+            try:
+                with self.store.group_write():
+                    led = self.reports.decide(identity, room, rid, request_id)
+                    if led is not None and led.get("state") != "settled":
+                        led.update(state="unknown", at=now)
+                        self.reports.put_decide_unlocked(identity, room, rid, led)
+            except Problem:
+                return
+            self.report_decide_due[room] = now
+            self._report_note_room(
+                room, "调整响应与本地记录不一致，已停止换号重放，将按原请求编号核对"
+            )
+
+    def _report_failed(self, op, ctx, exc):
+        kind, room = ctx.get("kind"), ctx.get("roomId")
+        code = problem_code(exc)
+        now = self.now()
+        if kind == "report_get":
+            identity, b = self._todo_identity_for(room, ctx.get("key"))
+            if identity is None:
+                self.message = "服务端未启用汇报能力或房间不可用，汇报已暂停"
+                return
+            self.report_fresh.discard(room)
+            if isinstance(exc, Offline):
+                self.report_due[room] = now + REPORT_INTERVAL
+                self._report_note_room(room, "网络异常，稍后自动重试汇报查询", b=b)
+                return
+            try:
+                with self.store.group_write():
+                    if self.store.group_state("report_room", [*identity, room]) is not None:
+                        self.reports.put_room_unlocked(identity, room, available=False)
+            except Problem:
+                pass
+            self.report_due.pop(room, None)
+            self._report_note_room(room, "服务端未启用汇报能力或房间不可用，汇报已暂停", b=b)
+            return
+        identity = ctx.get("identity")
+        if not identity:
+            identity, b = self._todo_identity_for(room, ctx.get("key"))
+        else:
+            b = next(
+                (x for x in self.bindings.values() if x.get("roomId") == room and x.get("collab")),
+                None,
+            )
+        if not (isinstance(identity, list) and len(identity) == 3 and room):
+            return
+        rid = ctx.get("reportId")
+        if kind == "report_receipt":
+            sid = ctx.get("sourceEventId")
+            if isinstance(exc, Gone):
+                try:
+                    with self.store.group_write():
+                        ev = self.reports.event(identity, room, rid, sid)
+                        if ev is not None and ev.get("state") != "delivered":
+                            ev.update(state="unknown", at=now)
+                            self.reports.put_event_unlocked(identity, room, rid, ev)
+                except Problem:
+                    pass
+                self._report_note_room(room, "无法核对原回执，稍后只重试查询，不会换号重发", b=b)
+            self.report_receipt_due[room] = now + REPORT_RECEIPT_INTERVAL
+            return
+        if kind == "report_submit":
+            sid = ctx.get("sourceEventId")
+            state, refusal = "unknown", ""
+            message = "提交结果未确认，正在核对原提交（不会换号补发）"
+            if isinstance(exc, Gone):
+                state, refusal = "refused", "unavailable"
+                message = "服务端未找到对应汇报约定或无权提交，未发送；请核对权限"
+            elif isinstance(exc, (Offline, OSError)):
+                state = "unknown"
+            elif isinstance(exc, Refused) and code in SUBMIT_REFUSALS:
+                if code == "uncertain":
+                    state, refusal = "quarantined", "uncertain"
+                    message = "回执不明，需人工核对原提交；本汇报已暂停自动外发"
+                else:
+                    state, refusal = "refused", code
+                    message = REPORT_SUBMIT_MESSAGES[code]
+                    if code in ("stale_policy", "stale_event"):
+                        message += "，请刷新后重新确认"
+            changed = False
+            try:
+                with self.store.group_write():
+                    ev = self.reports.event(identity, room, rid, sid)
+                    if ev is not None and ev.get("state") != "delivered":
+                        changed = ev.get("state") != state
+                        ev.update(state=state, at=now)
+                        if refusal:
+                            ev["refusal"] = refusal
+                        self.reports.put_event_unlocked(identity, room, rid, ev)
+                        arts = self.reports.artifacts(identity, room, rid)
+                        fields = {}
+                        if state == "quarantined" and not arts.get("quarantine"):
+                            fields["quarantine"] = True
+                        last = max(
+                            int(arts.get("lastArtifactVersion") or 0),
+                            int(ev.get("artifactVersion") or 0),
+                        )
+                        if last != arts.get("lastArtifactVersion"):
+                            fields["lastArtifactVersion"] = last
+                        if fields:
+                            self.reports.put_artifacts_unlocked(identity, room, rid, **fields)
+            except Problem:
+                pass
+            if state == "unknown":
+                self.report_receipt_due[room] = now
+            if code in ("stale_policy", "stale_event"):
+                self.report_due[room] = 0
+                self._queue_report_get(room)
+            if changed or state in ("refused", "quarantined"):
+                self._report_note_room(room, message, b=b)
+            return
+        if kind == "report_decide":
+            request_id = ctx.get("requestId")
+            state, code_result = "unknown", ""
+            message = "调整结果未确认，正在用原请求编号核对（不会换号重放）"
+            if isinstance(exc, Gone):
+                state, code_result = "settled", "unavailable"
+                message = REPORT_DECIDE_MESSAGES["not_found"]
+            elif isinstance(exc, Refused) and (code in DECIDE_CODES or code in DECIDE_REFUSAL_CODES):
+                # halo only ever answers a rejected decide with `forbidden` (403) or
+                # `unavailable` (any other status); both prove the change was not applied.
+                state, code_result = "settled", code
+                message = REPORT_DECIDE_MESSAGES.get(code, "服务端未接受本次调整，请到网页核对约定")
+            try:
+                with self.store.group_write():
+                    led = self.reports.decide(identity, room, rid, request_id)
+                    if led is not None and led.get("state") != "settled":
+                        led["state"] = state
+                        led["at"] = now
+                        if state == "settled":
+                            led["result"] = {"code": code_result}
+                        self.reports.put_decide_unlocked(identity, room, rid, led)
+            except Problem:
+                pass
+            if state == "unknown":
+                self.report_decide_due[room] = now
+            else:
+                self.report_due[room] = 0
+                self._queue_report_get(room)
+            self._report_note_room(room, message, b=b)
+            return
+
+    # -- report commands -------------------------------------------------------
+
+    def _report_check_binding(self, b):
+        g = self.g
+        check(g.protocol == "v2" and not g.stopped(), "请先连接星环茶室")
+        check(not b.get("stop"), "本机已停止，请先解绑")
+        check(not b.get("halted"), "该绑定已停用，请解绑后重新绑定")
+
+    def _report_require(self, b, identity, args):
+        room = b["roomId"]
+        rec = self.reports.room(identity, room)
+        check(rec.get("enabled"), "本房进展汇报未开启")
+        report_id = args.get("reportId")
+        check(valid_id(report_id), "请选择本人汇报约定")
+        st = self.reports.state(identity, room, report_id)
+        check(st is not None, "请先刷新本人汇报约定")
+        return rec, st["report"]
+
+    def _report_state_gate(self, report, now_ms):
+        outbound = (report.get("publication") or {}).get("outbound")
+        check(
+            report.get("state") != "frozen" and outbound != "frozen",
+            "汇报约定已冻结（作者/群变更），请到网页核对",
+        )
+        check(
+            report.get("state") != "expired"
+            and outbound != "expired"
+            and now_ms < report.get("effectiveExpiresAtMs", 0),
+            "汇报约定已到期",
+        )
+        check(outbound != "stopped", "约定已停发")
+
+    @staticmethod
+    def _report_report_ok(report, now_ms):
+        outbound = (report.get("publication") or {}).get("outbound")
+        return (
+            report.get("state") == "active"
+            and outbound not in ("stopped", "frozen", "expired")
+            and now_ms < report.get("effectiveExpiresAtMs", 0)
+        )
+
+    def _report_purge(self, identity):
+        try:
+            self.reports.purge(identity, self.now())
+        except Problem:
+            pass
+
+    def _report_candidate(self, b, identity, report, info, action):
+        room = b["roomId"]
+        rec = self.reports.room(identity, room)
+        candidate = {
+            "reportId": report.get("reportId"),
+            "topicId": report.get("topicId"),
+            "localBindingKey": b.get("key"),
+            "fields": {
+                "action": action,
+                "topicShort": short_topic(report.get("topicId") or ""),
+                "agentAlias": b.get("alias", ""),
+                "label": rec.get("label") or b.get("label", ""),
+                "mode": report.get("mode"),
+                "trigger": report.get("trigger"),
+                "audience": report.get("audience"),
+                "policyVersion": report.get("policyVersion"),
+                "expiresAtMs": report.get("expiresAtMs"),
+                "effectiveExpiresAtMs": report.get("effectiveExpiresAtMs"),
+            },
+            "createdAt": self.now(),
+            "verified": False,
+            "reason": info.get("reason", ""),
+        }
+        try:
+            with self.store.group_write():
+                self.reports.put_candidate_unlocked(identity, room, candidate)
+        except Problem:
+            pass
+
+    def _report_enable(self, args):
+        b = self._todo_binding(args)
+        self._report_check_binding(b)
+        identity = self._todo_identity(b)
+        room = b["roomId"]
+        on = args.get("on")
+        check(type(on) is bool, "无效的汇报开关")
+        rec = self.reports.room(identity, room)
+        if on:
+            check(self.now() * 1000 < b.get("expiresAtMs", 0), "房间已到期，请刷新绑定")
+            if rec.get("enabled") and rec.get("available"):
+                self._report_note_room(room, "本房进展汇报已开启", b=b)
+                return
+            with self.store.group_write():
+                self.reports.put_room_unlocked(
+                    identity,
+                    room,
+                    enabled=True,
+                    available=True,
+                    label=b.get("label", ""),
+                    expiresAtMs=b.get("expiresAtMs", 0),
+                    revision=max(rec.get("revision") or 0, b.get("revision", 0)),
+                    seenAt=self.now(),
+                )
+            self._report_purge(identity)
+            self.report_due[room] = 0
+            self.report_receipt_due[room] = 0
+            self.report_decide_due[room] = 0
+            self.report_fresh.discard(room)
+            self._queue_report_get(room)
+            self._report_note_room(room, "已开启本房进展汇报，正在读取本人汇报约定", b=b)
+            return
+        # Rollback: hide controls, cancel unsubmitted timers, keep metadata and keys.
+        with self.store.group_write():
+            if self.store.group_state("report_room", [*identity, room]) is not None:
+                self.reports.put_room_unlocked(identity, room, enabled=False)
+        self.queue = [
+            q
+            for q in self.queue
+            if not (q.get("kind") in REPORT_QUEUE_KINDS and q.get("roomId") == room)
+        ]
+        try:
+            self.reports.clear_room(identity, room, disable=False)
+        except Problem:
+            pass
+        self.report_due.pop(room, None)
+        self.report_receipt_due.pop(room, None)
+        self.report_decide_due.pop(room, None)
+        self.report_sel.pop(room, None)
+        self.report_verified.pop(room, None)
+        self.report_fresh.discard(room)
+        self._report_note_room(
+            room, "已关闭本房进展汇报：已撤销未提交定时任务，保留待审元数据与已提交键", b=b
+        )
+
+    def _report_select(self, args):
+        b = self._todo_binding(args)
+        identity = self._todo_identity(b)
+        room = b["roomId"]
+        report_id = args.get("reportId")
+        check(valid_id(report_id), "请选择本人汇报约定")
+        st = self.reports.state(identity, room, report_id)
+        check(st is not None, "汇报约定已变化，请刷新")
+        with self.store.group_write():
+            if self.store.group_state("report_room", [*identity, room]) is not None:
+                self.reports.put_room_unlocked(identity, room, selectedReportId=report_id)
+        self.report_sel[room] = report_id
+
+    @staticmethod
+    def _new_report_todo(version, report, payload, terminal, now):
+        return {
+            "artifactVersion": version,
+            "policyVersion": report["policyVersion"],
+            "payload": deepcopy(payload),
+            "kind": "terminal" if terminal else "progress",
+            "state": "pending",
+            "stale": False,
+            "cleared": False,
+            "createdAt": now,
+            "updatedAt": now,
+        }
+
+    def _new_report_event(self, identity, room, report, todo, manual, now):
+        """Write-ahead ledger: the exact payload and digest are sealed before any send."""
+        check(self.store.db.in_transaction, "群任务状态需在事务内保存")
+        payload_todo = todo["payload"]
+        sid = new_source_event_id()
+        payload = {
+            "reportId": report["reportId"],
+            "sourceEventId": sid,
+            "policyVersion": report["policyVersion"],
+            "phase": payload_todo["phase"],
+            "artifactVersion": todo["artifactVersion"],
+            "occurredAt": payload_todo["occurredAt"],
+            "summary": deepcopy(payload_todo["summary"]),
+        }
+        if "terminalBasis" in payload_todo:
+            payload["terminalBasis"] = payload_todo["terminalBasis"]
+        if manual:
+            payload["manualApproval"] = {"artifactVersion": todo["artifactVersion"], "consent": True}
+        event = {
+            "sourceEventId": sid,
+            "payload": payload,
+            "digest": hashlib.sha256(pack(payload)).hexdigest(),
+            "artifactVersion": todo["artifactVersion"],
+            "policyVersion": report["policyVersion"],
+            "phase": payload_todo["phase"],
+            "occurredAt": payload_todo["occurredAt"],
+            "state": "sending",
+            "receipt": None,
+            "attempts": 0,
+            "manual": bool(manual),
+            "at": now,
+        }
+        self.reports.put_event_unlocked(identity, room, report["reportId"], event)
+        return event
+
+    def _report_auto_gate(self, b, identity, report, version, phase, terminal, arts, events, now_ms):
+        mine = [e for e in events if e.get("artifactVersion") == version]
+        if mine:
+            if all(e.get("state") == "review" for e in mine):
+                return False, "服务端要求先预览，本条已退回本机待审，请本人确认后分享"
+            return False, "该版本已提交，未重复发送"
+        ok, why = can_submit(
+            report,
+            True,
+            now_ms,
+            b.get("availability"),
+            self._gated(b),
+            bool(arts.get("quarantine")),
+            any(self._report_event_open(e) for e in events),
+            outlet="auto",
+        )
+        if not ok:
+            return False, why
+        room = b["roomId"]
+        report_id = report["reportId"]
+        if room not in self.report_fresh:
+            return False, "正在核对汇报授权，暂不自动提交"
+        if self._report_room_state(identity, room) != "active":
+            return False, "房间已暂停或已结束，暂不自动提交"
+        if self._report_pending_stop(identity, room, report_id):
+            return False, "正在停止汇报，暂不自动提交"
+        if any(
+            led.get("state") in ("sending", "unknown")
+            for led in self._report_decides(identity, room, report_id)
+        ):
+            return False, "汇报调整待核对，暂不自动提交"
+        snap = arts.get("lastConfirmed")
+        confirmed_phase = snap.get("phase") if isinstance(snap, dict) else None
+        phase_changed = confirmed_phase != phase
+        if not would_select(report.get("mode"), report.get("trigger"), phase, terminal, phase_changed):
+            return False, "当前模式或触发未选择此阶段，未发送"
+        return True, ""
+
+    def _report_prepare(self, args):
+        b = self._todo_binding(args)
+        self._report_check_binding(b)
+        identity = self._todo_identity(b)
+        room = b["roomId"]
+        _, report = self._report_require(b, identity, args)
+        report_id = report["reportId"]
+        now = self.now()
+        now_ms = int(now * 1000)
+        info = self._report_verify(b, report)
+        self._report_cache_verify(room, report_id, info)
+        if not info["verified"]:
+            if info["kind"] == "source":
+                self._report_candidate(b, identity, report, info, "prepare")
+            raise Problem(info["reason"])
+        self._report_state_gate(report, now_ms)
+        phase, basis = args.get("phase"), args.get("terminal_basis")
+        check(phase in REPORT_PHASES, "请选择阶段")
+        terminal = phase == "terminal"
+        if terminal:
+            check(basis in REPORT_TERMINAL_BASES, "完成须选择终态依据（结果/未复现/失败）")
+        else:
+            check(basis is None, "非终态不得携带终态依据")
+        summary = build_summary(args.get("target"), args.get("outcomes", ""), args.get("blockers", ""))
+        validate_summary(summary, self._report_secrets(b, info))
+        occurred = args.get("occurredAt")
+        if occurred is None:
+            occurred = now_ms
+        check(type(occurred) is int and 0 < occurred <= now_ms, "更新时间无效")
+        payload = {"phase": phase, "summary": summary, "occurredAt": occurred}
+        if terminal:
+            payload["terminalBasis"] = basis
+        self._report_purge(identity)
+
+        def sig(todo):
+            p = todo.get("payload") or {}
+            return (p.get("phase"), p.get("terminalBasis"), p.get("summary"))
+
+        new_sig = (phase, basis if terminal else None, summary)
+        sid = None
+        with self.store.group_write():
+            arts = self.reports.artifacts(identity, room, report_id)
+            cur = int(arts.get("nextArtifactVersion") or 1)
+            todos = {t["artifactVersion"]: t for t in self.reports.todos(identity, room, report_id)}
+            existing = todos.get(cur)
+            events = self._report_events(identity, room, report_id)
+            submitted = any(e.get("artifactVersion") == cur for e in events)
+            if existing is None:
+                action = "new"
+            else:
+                old_sig = sig(existing)
+                state = existing.get("state")
+                if state == "rejected":
+                    action = "bump"
+                elif state == "sent" or submitted:
+                    action = "same" if old_sig == new_sig else "bump"
+                elif state == "pending" and not existing.get("cleared"):
+                    action = "same" if old_sig == new_sig else "update"
+                else:
+                    action = "same" if old_sig == new_sig and not existing.get("cleared") else "bump"
+            if action == "bump":
+                version = cur + 1
+                for other in self.reports.todos(identity, room, report_id):
+                    if other.get("state") in ("pending", "rejected") and not other.get("stale"):
+                        self.reports.put_todo_unlocked(
+                            identity, room, report_id, dict(other, stale=True, updatedAt=now)
+                        )
+                self.reports.put_artifacts_unlocked(
+                    identity,
+                    room,
+                    report_id,
+                    nextArtifactVersion=version,
+                    lastArtifactVersion=max(int(arts.get("lastArtifactVersion") or 0), version),
+                )
+                todo = self._new_report_todo(version, report, payload, terminal, now)
+                self.reports.put_todo_unlocked(identity, room, report_id, todo)
+            elif action == "new":
+                version = cur
+                self.reports.put_artifacts_unlocked(
+                    identity,
+                    room,
+                    report_id,
+                    lastArtifactVersion=max(int(arts.get("lastArtifactVersion") or 0), cur),
+                )
+                todo = self._new_report_todo(version, report, payload, terminal, now)
+                self.reports.put_todo_unlocked(identity, room, report_id, todo)
+            elif action == "update":
+                version = cur
+                todo = dict(existing)
+                todo.update(
+                    payload=payload,
+                    policyVersion=report["policyVersion"],
+                    kind="terminal" if terminal else "progress",
+                    updatedAt=now,
+                )
+                self.reports.put_todo_unlocked(identity, room, report_id, todo)
+            else:
+                version = cur
+                todo = existing
+                if todo.get("state") == "pending" and not todo.get("cleared"):
+                    todo = dict(existing)
+                    todo["payload"] = dict(existing["payload"], occurredAt=occurred)
+                    # Re-saving identical content after a policy refresh keeps the same
+                    # work version but adopts the latest policy version the owner confirmed.
+                    todo["policyVersion"] = report["policyVersion"]
+                    todo["updatedAt"] = now
+                    self.reports.put_todo_unlocked(identity, room, report_id, todo)
+            arts = self.reports.artifacts(identity, room, report_id)
+            events = self._report_events(identity, room, report_id)
+            auto, why = self._report_auto_gate(
+                b, identity, report, version, phase, terminal, arts, events, now_ms
+            )
+            if auto and todo.get("state") == "pending" and not todo.get("cleared"):
+                event = self._new_report_event(identity, room, report, todo, manual=False, now=now)
+                sid = event["sourceEventId"]
+            elif not why or why == "当前约定仅需本人确认后分享，不自动外发":
+                why = "已保存为本机待办（不发送），确认后才分享"
+        if sid:
+            self._queue_report_submit(identity, room, report_id, sid)
+            self._report_note_room(room, "已提交进展摘要，等待送达", b=b)
+        else:
+            self._report_note_room(room, why, b=b)
+
+    def _report_reject(self, args):
+        b = self._todo_binding(args)
+        self._report_check_binding(b)
+        identity = self._todo_identity(b)
+        room = b["roomId"]
+        _, report = self._report_require(b, identity, args)
+        report_id = report["reportId"]
+        arts = self.reports.artifacts(identity, room, report_id)
+        version = args.get("artifactVersion")
+        if version is None:
+            version = int(arts.get("nextArtifactVersion") or 1)
+        check(type(version) is int and version >= 1, "版本无效")
+        now = self.now()
+        events = self._report_events(identity, room, report_id)
+        check(
+            not any(
+                e.get("artifactVersion") == version
+                and e.get("state") in ("sending", "unknown", "accepted", "delivered")
+                for e in events
+            ),
+            "该版本已提交或待核对，不能拒发",
+        )
+        with self.store.group_write():
+            todo = self.reports.todo(identity, room, report_id, version)
+            check(todo is not None and todo.get("state") == "pending", "没有可拒发的待办")
+            self.reports.put_todo_unlocked(
+                identity,
+                room,
+                report_id,
+                dict(todo, state="rejected", rejectedAt=now, updatedAt=now),
+            )
+        self._report_note_room(room, "已拒发，本机待办保留为已拒发（不会自动重试）", b=b)
+
+    def _report_confirm(self, args):
+        b = self._todo_binding(args)
+        self._report_check_binding(b)
+        identity = self._todo_identity(b)
+        room = b["roomId"]
+        _, report = self._report_require(b, identity, args)
+        report_id = report["reportId"]
+        check(args.get("consent") is True, "请先勾选确认公开这一版摘要")
+        now = self.now()
+        now_ms = int(now * 1000)
+        info = self._report_verify(b, report)
+        self._report_cache_verify(room, report_id, info)
+        if not info["verified"]:
+            if info["kind"] == "source":
+                self._report_candidate(b, identity, report, info, "confirm")
+            raise Problem(info["reason"])
+        check(b.get("availability") == "online", gate_message(b.get("availability")))
+        check(not b.get("gated"), "设备状态待核对，请刷新后再试")
+        check(self._report_room_state(identity, room) == "active", "房间已暂停或已结束，暂停期间不提交")
+        arts = self.reports.artifacts(identity, room, report_id)
+        events = self._report_events(identity, room, report_id)
+        ok, why = can_submit(
+            report,
+            True,
+            now_ms,
+            b.get("availability"),
+            self._gated(b),
+            bool(arts.get("quarantine")),
+            any(self._report_event_open(e) for e in events),
+        )
+        check(ok, why)
+        check(not self._report_pending_stop(identity, room, report_id), "正在停止汇报，暂不提交")
+        cur = int(arts.get("nextArtifactVersion") or 1)
+        version = args.get("artifactVersion")
+        if version is None:
+            version = cur
+        check(type(version) is int and version == cur, "该版本已被新工作版本取代，请核对后重新确认")
+        todo = self.reports.todo(identity, room, report_id, version)
+        check(
+            todo is not None and todo.get("state") == "pending" and not todo.get("cleared") and todo.get("payload"),
+            "请先保存要分享的摘要",
+        )
+        check(not todo.get("stale"), "该待办已被新工作版本取代，请核对后重新确认")
+        check(todo.get("policyVersion") == report.get("policyVersion"), "汇报策略已变化，请刷新后重新确认")
+        mine = [e for e in events if e.get("artifactVersion") == version]
+        manual = manual_approval_allowed(report.get("publication"))
+        # Only an event whose receipt query proved the row never reached the server may be
+        # replayed: same sourceEventId, same payload, never a fresh key.
+        replay = [
+            e
+            for e in mine
+            if e.get("state") == "unknown"
+            and e.get("notFound")
+            and bool(e.get("manual")) == bool(manual)
+        ]
+        # A `review` answer proved the server stored nothing (it answers review before any
+        # write): that event returned the content to local review and must not block the
+        # owner's explicit confirmation under the latest publication.
+        blocking = [
+            e
+            for e in mine
+            if e.get("state") in ("sending", "unknown", "accepted", "delivered", "quarantined")
+            and e not in replay
+        ]
+        check(not blocking, "该版本已提交或待核对，请点击「核对原提交」")
+        sid = ""
+        with self.store.group_write():
+            todo2 = self.reports.todo(identity, room, report_id, version)
+            check(
+                todo2 is not None and todo2.get("state") == "pending" and todo2.get("payload"),
+                "请先保存要分享的摘要",
+            )
+            if replay:
+                ev = replay[0]
+                check(
+                    ev.get("policyVersion") == report.get("policyVersion"),
+                    "汇报策略已变化，请刷新后重新确认",
+                )
+                payload2 = todo2["payload"]
+                want = {
+                    "reportId": report["reportId"],
+                    "sourceEventId": ev["sourceEventId"],
+                    "policyVersion": report["policyVersion"],
+                    "phase": payload2["phase"],
+                    "artifactVersion": version,
+                    "occurredAt": payload2["occurredAt"],
+                    "summary": deepcopy(payload2["summary"]),
+                }
+                if "terminalBasis" in payload2:
+                    want["terminalBasis"] = payload2["terminalBasis"]
+                if manual:
+                    want["manualApproval"] = {"artifactVersion": version, "consent": True}
+                check(
+                    hashlib.sha256(pack(want)).hexdigest() == ev.get("digest"),
+                    "原提交内容已变化，请重新准备新版本后再确认",
+                )
+                ev2 = dict(ev, state="sending", at=now)
+                ev2.pop("notFound", None)
+                self.reports.put_event_unlocked(identity, room, report_id, ev2)
+                sid = ev["sourceEventId"]
+            else:
+                event = self._new_report_event(identity, room, report, todo2, manual=manual, now=now)
+                sid = event["sourceEventId"]
+        self._queue_report_submit(identity, room, report_id, sid)
+        self._report_note_room(room, "正在分享本条摘要，等待送达确认", b=b)
+
+    def _report_decide_unlocked(self, identity, room, report_id, decision, fields, now):
+        request_id = fields["requestId"]
+        ledger = {
+            "requestId": request_id,
+            "decision": decision,
+            "fields": fields,
+            "digest": hashlib.sha256(pack(fields)).hexdigest(),
+            "state": "sending",
+            "result": None,
+            "at": now,
+        }
+        self.reports.put_decide_unlocked(identity, room, report_id, ledger)
+        return ledger
+
+    def _report_mode(self, args):
+        b = self._todo_binding(args)
+        self._report_check_binding(b)
+        identity = self._todo_identity(b)
+        room = b["roomId"]
+        _, report = self._report_require(b, identity, args)
+        report_id = report["reportId"]
+        choice = args.get("choice")
+        check(choice in REPORT_CHOICE, "无效的汇报模式")
+        now = self.now()
+        info = self._report_verify(b, report)
+        self._report_cache_verify(room, report_id, info)
+        if not info["verified"]:
+            if info["kind"] == "source":
+                self._report_candidate(b, identity, report, info, "mode")
+            raise Problem(info["reason"])
+        decision, mode, trigger = REPORT_CHOICE[choice]
+        if decision != "stop":
+            # halo actInTx allows a paused room only stop/author_revoke; anything else is
+            # denied with 403 forbidden, so refuse locally instead of writing a doomed ledger.
+            check(
+                self._report_room_state(identity, room) == "active",
+                "房间已暂停或已结束，暂停期间只能关闭汇报",
+            )
+        version = report.get("policyVersion")
+        check(type(version) is int and version >= 1, "请先刷新本人汇报约定")
+        request_id = new_request_id()
+        fields = {
+            "roomId": room,
+            "agentsV2": True,
+            "collabV1": True,
+            "reportId": report_id,
+            "requestId": request_id,
+            "expectedVersion": version,
+            "decision": decision,
+        }
+        if mode is not None:
+            fields["mode"] = mode
+        if trigger is not None:
+            fields["trigger"] = trigger
+        with self.store.group_write():
+            self._report_decide_unlocked(identity, room, report_id, decision, fields, now)
+        if decision == "stop":
+            self.queue = [
+                q
+                for q in self.queue
+                if not (q.get("kind") == "report_submit" and q.get("reportId") == report_id)
+            ]
+            self._report_note_room(room, "正在停止该汇报约定（不会暂停房间或工作）", b=b)
+        else:
+            self._report_note_room(room, "正在调整汇报约定，等待服务器确认", b=b)
+        self._queue_report_decide(identity, room, report_id, request_id)
+
+    def _report_plan(self, args, action):
+        b = self._todo_binding(args)
+        self._report_check_binding(b)
+        identity = self._todo_identity(b)
+        room = b["roomId"]
+        _, report = self._report_require(b, identity, args)
+        report_id = report["reportId"]
+        pending = report.get("pending")
+        check(isinstance(pending, dict) and pending.get("planId"), "没有待确认的方案，请刷新")
+        now = self.now()
+        info = self._report_verify(b, report)
+        self._report_cache_verify(room, report_id, info)
+        if not info["verified"]:
+            if info["kind"] == "source":
+                self._report_candidate(b, identity, report, info, action)
+            raise Problem(info["reason"])
+        if action == "confirm":
+            check(
+                pending.get("kind") == "widen_auto",
+                "含混指令方案不能直接确认扩大，请到网页处理或关闭汇报",
+            )
+        check(
+            self._report_room_state(identity, room) == "active",
+            "房间已暂停或已结束，暂停期间只能关闭汇报",
+        )
+        version = report.get("policyVersion")
+        check(type(version) is int and version >= 1, "请先刷新本人汇报约定")
+        request_id = new_request_id()
+        fields = {
+            "roomId": room,
+            "agentsV2": True,
+            "collabV1": True,
+            "reportId": report_id,
+            "requestId": request_id,
+            "expectedVersion": version,
+            "decision": action,
+            "planId": pending["planId"],
+        }
+        if action == "confirm":
+            fields["consent"] = True
+        with self.store.group_write():
+            self._report_decide_unlocked(identity, room, report_id, action, fields, now)
+        self._queue_report_decide(identity, room, report_id, request_id)
+        self._report_note_room(
+            room, "正在确认扩大" if action == "confirm" else "正在撤回待确认方案", b=b
+        )
+
+    def _report_reconcile(self, args):
+        b = self._todo_binding(args)
+        self._report_check_binding(b)
+        identity = self._todo_identity(b)
+        room = b["roomId"]
+        rec = self.reports.room(identity, room)
+        check(rec.get("enabled") and rec.get("available", True), "本房进展汇报未开启或服务端不可用")
+        report_id = args.get("reportId")
+        if report_id is not None:
+            check(valid_id(report_id), "请选择本人汇报约定")
+            check(self.reports.state(identity, room, report_id) is not None, "请先刷新本人汇报约定")
+        queued = 0
+        for rid in [report_id] if report_id else self._report_report_ids(identity, room):
+            for ev in self._report_events(identity, room, rid):
+                if self._report_event_queryable(ev):
+                    self._queue_report_receipt(room, rid, ev["sourceEventId"])
+                    queued += 1
+        for rid, led in self._report_unsettled_decides(identity, room, report_id):
+            self._queue_report_decide(identity, room, rid, led["requestId"], front=False)
+            queued += 1
+        check(queued > 0, "没有待核对的提交")
+        self.report_receipt_due[room] = self.now()
+        self.report_decide_due[room] = self.now()
+        self._report_note_room(room, "正在用原提交编号核对结果（不会换号补发）", b=b)
+
+    # -- report presentation ---------------------------------------------------
+
+    def _report_summary(self, b):
+        if not b.get("collab"):
+            return {"enabled": False, "available": True, "count": 0, "pending": 0, "unknown": 0}
+        view = self._report_view(b)
+        return {
+            "enabled": bool(view["enabled"]),
+            "available": bool(view["available"]),
+            "count": len(view["reports"]),
+            "pending": sum(1 for t in view["todos"] if t["state"] == "pending"),
+            "unknown": int(view.get("unknown") or 0),
+        }
+
+    def _report_status(
+        self, rep, rec, info, arts, open_events, pending, todo, now_ms, missing=False,
+        decide_pending=False, returned=False,
+    ):
+        if not info.get("verified"):
+            return info.get("reason") or "来源或当前线程无法核实，仅生成本机候选方案，未授权"
+        if arts.get("quarantine"):
+            return "回执不明，需人工核对原提交；本汇报已暂停自动外发"
+        if open_events:
+            return "上次提交结果待核对，请点击「核对原提交」"
+        if missing:
+            return "原提交未入库，未自动重发；可点击「核对原提交」或重新确认后原样重放"
+        if not rec.get("available", True):
+            return "服务端未启用汇报能力或房间不可用，汇报已暂停"
+        if decide_pending:
+            return "汇报调整待核对，请点击「核对原提交」或刷新后重试"
+        if pending:
+            if pending.get("kind") == "widen_auto":
+                return "扩大自动分享需本人确认"
+            return "有待处理的含混指令，请到网页核对"
+        outbound = (rep.get("publication") or {}).get("outbound")
+        if rep.get("state") == "frozen" or outbound == "frozen":
+            return "汇报约定已冻结（作者/群变更），请到网页核对"
+        if rep.get("state") == "expired" or outbound == "expired":
+            return "汇报约定已到期"
+        if outbound == "stopped":
+            return "约定已停发"
+        if now_ms >= rep.get("effectiveExpiresAtMs", 0):
+            return "汇报约定已到期"
+        if todo is None:
+            return "暂无待审结论"
+        if todo["state"] == "rejected":
+            return "该版本已拒发，可修改后重新保存为新版本"
+        if todo["state"] == "sent":
+            return "该版本已确认发送；后续进展请重新保存为新版本"
+        if todo["stale"]:
+            return "已被新工作版本取代"
+        if todo["policyStale"]:
+            return "汇报策略已变化，请刷新后重新确认"
+        if todo["cleared"]:
+            return "未提交预览已清除，请重新保存"
+        if returned:
+            return "服务端要求先预览，本条已退回本机待审（未发送），请本人确认后分享"
+        return f"待审结论（原工作版本 v{todo['artifactVersion']}），确认后才分享"
+
+    def _report_view(self, b):
+        """Local-only report view for the desktop page; body text never leaves this view."""
+        out = deepcopy(REPORT_DEFAULT_VIEW)
+        out["unknown"] = 0
+        ident, room = b.get("identity"), b.get("roomId")
+        if not (b.get("collab") and isinstance(ident, list) and len(ident) == 3 and room):
+            return out
+        try:
+            rec = self.reports.room(ident, room)
+        except Problem:
+            return out
+        out.update(enabled=bool(rec.get("enabled")), available=bool(rec.get("available", True)))
+        running = not (b.get("stop") or b.get("halted") or self.g.stopped())
+        out["actions"]["can_toggle"] = running
+        if not out["enabled"]:
+            return out
+        now_ms = int(self.now() * 1000)
+        cache = self.report_verified.get(room) or {}
+        try:
+            states = dict(self.reports.states(ident, room))
+        except Problem:
+            states = {}
+        known = [rid for rid in (rec.get("known") or []) if rid in states]
+        rows = []
+        for rid in known:
+            rep = states[rid]
+            info = cache.get(rid) or {}
+            arts = self.reports.artifacts(ident, room, rid)
+            todos = self.reports.todos(ident, room, rid)
+            events = self._report_events(ident, room, rid)
+            rows.append(
+                {
+                    "reportId": rid,
+                    "short": rid[:8],
+                    "topicId": rep["topicId"],
+                    "topicShort": short_topic(rep["topicId"]),
+                    "mode": rep["mode"],
+                    "modeText": REPORT_MODE_TEXT.get(rep["mode"], rep["mode"]),
+                    "trigger": rep["trigger"],
+                    "audience": rep["audience"],
+                    "state": rep["state"],
+                    "outbound": rep["publication"]["outbound"],
+                    "outboundText": REPORT_OUTBOUND_TEXT.get(rep["publication"]["outbound"], ""),
+                    "effectiveAudience": rep["publication"]["effectiveAudience"],
+                    "policyVersion": rep["policyVersion"],
+                    "expiresAtMs": rep["expiresAtMs"],
+                    "effectiveExpiresAtMs": rep["effectiveExpiresAtMs"],
+                    "verified": bool(info.get("verified")),
+                    "verifyReason": info.get("reason", ""),
+                    "quarantined": bool(arts.get("quarantine")),
+                    "unknown": sum(1 for e in events if self._report_event_open(e)),
+                    "pendingPlan": bool(rep.get("pending")),
+                    "lastConfirmed": deepcopy(arts.get("lastConfirmed")),
+                    "pendingTodos": sum(
+                        1 for t in todos if t.get("state") == "pending" and not t.get("cleared")
+                    ),
+                }
+            )
+        out["reports"] = rows
+        out["authored"] = [
+            {
+                "short": a["reportId"][:8],
+                "topicShort": short_topic(a["topicId"]),
+                "modeText": REPORT_MODE_TEXT.get(a["mode"], a["mode"]),
+                "state": a["state"],
+                "outboundText": REPORT_OUTBOUND_TEXT.get(a["publication"]["outbound"], ""),
+                "authorState": a["author"]["state"],
+            }
+            for a in (rec.get("authored") or [])
+            if isinstance(a, dict) and a.get("reportId")
+        ]
+        out["actions"]["can_toggle"] = running
+        ids = [r["reportId"] for r in rows]
+        sel = self.report_sel.get(room) or rec.get("selectedReportId")
+        if sel not in ids:
+            sel = ids[0] if ids else None
+        out["selected"] = sel
+        if sel is None:
+            out["notice"] = "尚无本人汇报约定；请先在网页创建并绑定本机 Agent 与话题"
+            return out
+        rep = states[sel]
+        info = cache.get(sel) or {}
+        arts = self.reports.artifacts(ident, room, sel)
+        todos = self.reports.todos(ident, room, sel)
+        events = self._report_events(ident, room, sel)
+        open_events = [e for e in events if self._report_event_open(e)]
+        missing_events = [
+            e for e in events if e.get("notFound") and e.get("state") not in ("delivered", "sent")
+        ]
+        decides = self._report_decides(ident, room, sel)
+        unsettled = [led for led in decides if led.get("state") in ("sending", "unknown")]
+        quarantine = bool(arts.get("quarantine"))
+        cur = int(arts.get("nextArtifactVersion") or 1)
+        todo_rows = []
+        for todo in todos:
+            payload = todo.get("payload") or {}
+            preview = ""
+            if payload.get("summary") and todo.get("state") != "rejected":
+                try:
+                    preview = render_preview(
+                        payload["summary"], payload["phase"], payload.get("terminalBasis")
+                    )
+                except Problem:
+                    preview = ""
+            todo_rows.append(
+                {
+                    "artifactVersion": todo["artifactVersion"],
+                    "policyVersion": todo.get("policyVersion"),
+                    "kind": todo.get("kind"),
+                    "state": todo.get("state"),
+                    "stale": bool(todo.get("stale")),
+                    "cleared": bool(todo.get("cleared")),
+                    "returned": todo.get("state") == "pending"
+                    and any(
+                        e.get("state") == "review"
+                        and e.get("artifactVersion") == todo["artifactVersion"]
+                        for e in events
+                    ),
+                    "current": todo["artifactVersion"] == cur,
+                    "policyStale": todo.get("policyVersion") != rep.get("policyVersion"),
+                    "phase": payload.get("phase"),
+                    "terminalBasis": payload.get("terminalBasis"),
+                    "occurredAt": payload.get("occurredAt"),
+                    "heading": (payload.get("summary") or {}).get("heading", ""),
+                    "bullets": list((payload.get("summary") or {}).get("bullets") or []),
+                    "preview": preview,
+                    "updatedAt": todo.get("updatedAt"),
+                }
+            )
+        current_todo = next((t for t in todo_rows if t["current"]), None)
+        out["todos"] = todo_rows
+        out["unknown"] = len(open_events) + len(missing_events)
+        out["preview"] = current_todo["preview"] if current_todo else ""
+        pending = rep.get("pending") if isinstance(rep.get("pending"), dict) else None
+        plan = None
+        if pending:
+            plan = {
+                "planId": pending["planId"],
+                "short": pending["planId"][:8],
+                "kind": pending["kind"],
+                "expiresAtMs": pending["expiresAtMs"],
+                "hasOriginalText": "originalText" in pending,
+                "expired": now_ms >= pending["expiresAtMs"],
+                "confirmable": pending["kind"] == "widen_auto" and now_ms < pending["expiresAtMs"],
+                "checklist": deepcopy((pending.get("plan") or {}).get("checklist")),
+            }
+        out["plan"] = plan
+        status_text = self._report_status(
+            rep, rec, info, arts, open_events, pending, current_todo, now_ms, bool(missing_events),
+            decide_pending=bool(unsettled),
+            returned=any(
+                e.get("state") == "review" and e.get("artifactVersion") == cur for e in events
+            ),
+        )
+        detail = {
+            "reportId": sel,
+            "short": sel[:8],
+            "topicShort": short_topic(rep["topicId"]),
+            "agentAlias": b.get("alias", ""),
+            "threadTitle": info.get("title", ""),
+            "roomLabel": rec.get("label") or b.get("label", ""),
+            "roomShort": (rec.get("label") or "")[:8],
+            "expiresAtMs": rep["expiresAtMs"],
+            "effectiveExpiresAtMs": rep["effectiveExpiresAtMs"],
+            "mode": rep["mode"],
+            "modeText": REPORT_MODE_TEXT.get(rep["mode"], rep["mode"]),
+            "trigger": rep["trigger"],
+            "triggerText": REPORT_TRIGGER_TEXT.get(rep["trigger"], rep["trigger"]),
+            "audience": rep["audience"],
+            "outbound": rep["publication"]["outbound"],
+            "outboundText": REPORT_OUTBOUND_TEXT.get(rep["publication"]["outbound"], ""),
+            "effectiveAudience": rep["publication"]["effectiveAudience"],
+            "state": rep["state"],
+            "policyVersion": rep["policyVersion"],
+            "verified": bool(info.get("verified")),
+            "verifyKind": info.get("kind", "source"),
+            "verifyReason": info.get("reason", ""),
+            "lastConfirmed": deepcopy(arts.get("lastConfirmed")),
+            "quarantined": quarantine,
+            "hasUnknown": bool(open_events or missing_events),
+            "unknownCount": len(open_events) + len(missing_events),
+            "notFound": bool(missing_events),
+            "pendingStop": any(
+                led.get("decision") == "stop" and led.get("state") != "settled" for led in decides
+            ),
+            "decidePending": bool(unsettled),
+            "policyStale": bool(current_todo and current_todo["policyStale"]),
+            "statusText": status_text,
+            "limits": REPORT_LIMITS,
+        }
+        out["detail"] = detail
+        out["notice"] = status_text
+        online = b.get("availability") == "online" and not self._gated(b)
+        room_state = self._report_room_state(ident, room)
+        available = bool(rec.get("available", True))
+        ready = bool(
+            running
+            and info.get("verified")
+            and online
+            and available
+            and room_state == "active"
+            and not quarantine
+            and not open_events
+            and not unsettled
+            and not detail["pendingStop"]
+        )
+        report_ok = self._report_report_ok(rep, now_ms)
+        todo_ok = bool(
+            current_todo
+            and current_todo["state"] == "pending"
+            and not current_todo["stale"]
+            and not current_todo["cleared"]
+            and not current_todo["policyStale"]
+        )
+        out["actions"] = {
+            "can_toggle": running,
+            "can_prepare": bool(ready and report_ok),
+            "can_confirm": bool(ready and report_ok and todo_ok),
+            "can_reject": bool(
+                running
+                and current_todo
+                and current_todo["state"] == "pending"
+                and not any(e.get("artifactVersion") == cur for e in events)
+            ),
+            "can_mode": bool(
+                running and info.get("verified") and not unsettled and room_state == "active"
+            ),
+            "can_stop": bool(running and info.get("verified") and not unsettled),
+            "can_reconcile": bool(
+                running
+                and (
+                    open_events
+                    or missing_events
+                    or any(e.get("state") == "quarantined" for e in events)
+                    or unsettled
+                )
+            ),
+            "can_confirm_plan": bool(
+                running
+                and info.get("verified")
+                and plan
+                and plan["confirmable"]
+                and not unsettled
+                and room_state == "active"
+            ),
+            "can_withdraw_plan": bool(
+                running
+                and info.get("verified")
+                and plan
+                and not unsettled
+                and not plan["expired"]
+                and room_state == "active"
+            ),
+        }
+        return out
+
     # -- presentation ---------------------------------------------------------
 
     def _summary(self, key, b):
@@ -4335,6 +6369,7 @@ class AgentsClient:
             "availability": b.get("availability") if b.get("collab") else None,
             "topicIds": list(b.get("topicIds") or []),
             "inbox": self._inbox_summary(b),
+            "report": self._report_summary(b),
             "displayName": b.get("displayName") or "",
         }
 
@@ -4545,6 +6580,7 @@ class AgentsClient:
             },
             "watch": self._watch_view(b),
             "inbox": self._inbox_view(b),
+            "report": self._report_view(b),
         }
 
     def _watch_view(self, b):
