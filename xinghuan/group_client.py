@@ -1,15 +1,30 @@
 """Group sessions. V1 uses one legacy binding; agentsV2 uses independent roomId+agentId bindings."""
 
+import hashlib
 import secrets
 import time
 from concurrent.futures import Future
 from copy import copy, deepcopy
 from threading import Thread
 
-from .common import Offline, Problem, check, safe_text, valid_id
+from .common import Offline, Problem, check, pack, safe_text, valid_id
 from .core import WAIT_LIMIT
+from .group_inbox import (
+    DECIDE_ACTIONS,
+    TERMINAL_STATES,
+    InboxBook,
+    action_payload,
+    decide_fields,
+    decision_digest,
+    new_request_id,
+    parse_decision,
+    parse_inbox,
+    parse_receipt,
+    reply_text,
+    staged_until,
+)
 from .group_turn import Draft, GroupTurn, Reason, Status, role_text, validate_job
-from .tea import Disconnected
+from .tea import Disconnected, Gone
 from .topic_binding import (
     AVAILABILITY,
     TopicBook,
@@ -23,12 +38,37 @@ CLAIM_LIMIT = 300  # M08 starts the lease on the first room_poll, not on begin.
 POLL_INTERVAL = 3  # Idle poll spacing; each agentsV2 binding is polled on its own schedule.
 WATCH_INTERVAL = 3  # New-session detection is throttled and read-only.
 AVAIL_INTERVAL = 15  # Collab bindings re-read availability at a quiet pace.
+INBOX_INTERVAL = 5  # B05 room_inbox poll spacing per enabled room.
+RECEIPT_INTERVAL = 5  # B05 room_receipt / unresolved decision replay spacing.
+REQUEST_TIMEOUT = 15  # A decision without any answer is treated as unknown after this.
+# Fixed refusal texts raised by tea.API.post / Tea.call at the transport or request layer
+# (400/403/422 before any 2xx answer, or no connected device): the server proved it did not
+# execute the decision, so a room_decide may be settled as rejected and never replayed.
+# Every other Problem (409-style uncertainty, tea.API.post's 200-response checks such as
+# "茶室返回格式错误" / "茶室返回内容过长", or any future post-answer text) may have arrived
+# after the server already applied the decision and must stay unknown with its request id.
+DECIDE_REFUSALS = frozenset(
+    {
+        "茶室请求被拒绝",
+        "茶室拒绝了本次操作，请核对人员及设备权限",
+        "请核对本机时间和邀请有效期",
+        "请先连接星环茶室",
+    }
+)
 ALIASES = ("A", "B", "C", "D", "E", "F")
 V2_ROOM_KEYS = frozenset({"roomId", "label", "state", "revision", "expiresAtMs"})
 V2_AGENT_KEYS = frozenset(
     {"agentId", "alias", "roleText", "state", "position", "boundHere", "legacy"}
 )
 TOPIC_OPS = ("topic_probe", "topic_bind", "topic_use", "topic_watch")
+TODO_OPS = (
+    "todo_enable",
+    "todo_select",
+    "todo_save",
+    "todo_auto",
+    "todo_decide",
+    "todo_reconcile",
+)
 COLLAB_ROW_KEYS = V2_AGENT_KEYS | {"displayName", "topicId", "availability", "lastSeenAt"}
 COLLAB_BIND_KEYS = frozenset(
     {
@@ -370,7 +410,7 @@ class GroupClient:
     def command(self, op, **args):
         if self.protocol == "v2":
             return self.v2.command(op, **args)
-        check(op not in TOPIC_OPS, "请先刷新房间")
+        check(op not in TOPIC_OPS and op not in TODO_OPS, "请先刷新房间")
         b = self.binding
         if op in ("mode", "bind", "unbind"):
             self.notice = ""
@@ -811,10 +851,27 @@ class AgentsClient:
         self.collab = set()  # rooms confirmed to echo collabV1 in this process
         self.watch = None  # in-memory new-session detection; never resumed after a restart
         self.checked = {}  # roomId -> next availability refresh (memory only)
+        # B05 private todos: only switch/ledger flags and private drafts live in the Vault.
+        self.inbox = InboxBook(self.store, self.now)
+        self.inbox_due = {}  # roomId -> next room_inbox poll (memory only)
+        self.receipt_due = {}  # roomId -> next room_receipt check (memory only)
+        self.decide_due = {}  # roomId -> next replay of an unsettled decision
+        self.auto_once = None  # (roomId, todoId) for the next agent draft only; never persisted
+        self.todo_sel = {}  # roomId -> selected todoId (presentation only)
+        self.inbox_waiting = {}  # roomId -> waiting from the last room_inbox answer
+        self.inbox_ambiguous = set()  # rooms where a job matched several todos (never guessed)
+        self.todo_notes = {}  # binding key -> last todo message; survives idle poll resets
         self.restore()
 
     def restore(self):
         """Runtime auto never survives a restart: stored mode is display/confirmation only."""
+        self.auto_once = None
+        self.inbox_due = {}
+        self.receipt_due = {}
+        self.decide_due = {}
+        self.todo_sel = {}
+        self.inbox_waiting = {}
+        self.inbox_ambiguous = set()
         for b in self.bindings.values():
             b.pop("switch", None)
             b.pop("action", None)
@@ -843,11 +900,27 @@ class AgentsClient:
                 if not b.get("unreplied"):
                     b["unreplied"] = True
                     self._save()
+            ident, room = b.get("identity"), b.get("roomId")
+            if b.get("collab") and ident and room and not b.get("pending"):
+                try:
+                    rec = self.inbox.room(ident, room)
+                except Problem:
+                    rec = None
+                if rec and rec.get("enabled"):
+                    # Recover todos and immediately re-check any unresolved ledger/receipt.
+                    self.inbox_due[room] = 0
+                    self.receipt_due[room] = 0
+                    self.decide_due[room] = 0
 
     def active(self):
         return bool(self.bindings or self.pending or self.queue)
 
     def reset(self, message=""):
+        idents = []
+        for b in self.bindings.values():
+            ident = b.get("identity")
+            if b.get("collab") and isinstance(ident, list) and len(ident) == 3 and ident not in idents:
+                idents.append(list(ident))
         if self.bindings:
             for b in self.bindings.values():
                 self._invalidate(b)
@@ -856,6 +929,12 @@ class AgentsClient:
                     self._forget_topic(b)
                 self.store.group_state("agents", "bindings", {})
             self.bindings = {}
+        for ident in idents:
+            # Device revoked: clear every private draft, keep submitted ledger keys.
+            try:
+                self.inbox.revoke(ident)
+            except Problem:
+                pass
         self.queue = []
         self.watch = None
         self.pending = None
@@ -863,6 +942,14 @@ class AgentsClient:
         self.notes = {}
         self.rooms = []
         self.server = {}
+        self.auto_once = None
+        self.inbox_due = {}
+        self.receipt_due = {}
+        self.decide_due = {}
+        self.todo_sel = {}
+        self.inbox_waiting = {}
+        self.inbox_ambiguous = set()
+        self.todo_notes = {}
         self.message = message
         self.notice = ""
         self.retry = self.due = 0
@@ -922,13 +1009,15 @@ class AgentsClient:
     def _turn(self, b):
         return GroupTurn(self.store, self.g.engine.client, self.g.now, scope=b.get("agentId"))
 
-    def _note(self, key, message=None, notice=None):
+    def _note(self, key, message=None, notice=None, todo=False):
         msg, ntc = self.notes.get(key, ["", ""])
         if message is not None:
             msg = message
             if message:
                 # A concrete binding event supersedes the last room-level operation notice.
                 self.message = ""
+            if not todo:
+                self.todo_notes.pop(key, None)
         if notice is not None:
             ntc = notice
         self.notes[key] = [msg, ntc]
@@ -963,11 +1052,34 @@ class AgentsClient:
         for key in ("job", "phase", "draft", "result", "attempted", "deadline"):
             b.pop(key, None)
         b.pop("action", None)
+        if b.get("collab") and b.get("roomId"):
+            # Interrupt/pause/unbind/expiry: the one-time auto consent dies at once.
+            self._clear_auto_once(room=b["roomId"])
+
+    def _inbox_forget(self, b):
+        """A binding left this device: clear its room's private drafts, keep ledger keys."""
+        ident, room = b.get("identity"), b.get("roomId")
+        if not (b.get("collab") and isinstance(ident, list) and len(ident) == 3 and room):
+            return
+        self._clear_auto_once(room=room)
+        try:
+            self.inbox.clear_room(ident, room, disable=True)
+        except Problem:
+            pass
+        self.inbox_due.pop(room, None)
+        self.receipt_due.pop(room, None)
+        self.decide_due.pop(room, None)
+        self.todo_sel.pop(room, None)
+        self.inbox_waiting.pop(room, None)
+        self.inbox_ambiguous.discard(room)
+        for k in [k for k, x in self.bindings.items() if x.get("roomId") == room]:
+            self.todo_notes.pop(k, None)
 
     def _drop(self, b, message=""):
         """Forget one binding locally; its scoped job fence stays so no stale draft can leave."""
         self._invalidate(b)
         key = b["key"]
+        self._inbox_forget(b)
         self.bindings.pop(key, None)
         if self.selected == key:
             self.selected = None
@@ -1073,7 +1185,35 @@ class AgentsClient:
             self.store.group_state("room", fence, updated)
 
     def _automatic(self, b, job):
-        return bool(b.get("auto")) and job["jobId"] != b.get("auto_fence") and not self._gated(b)
+        return (
+            bool(b.get("auto") or self._auto_once_for(b, job))
+            and job["jobId"] != b.get("auto_fence")
+            and not self._gated(b)
+        )
+
+    def _clear_auto_once(self, room=None, todo=None):
+        current = self.auto_once
+        if not current:
+            return
+        if (room is None or current[0] == room) and (todo is None or current[1] == todo):
+            self.auto_once = None
+
+    def _auto_once_for(self, b, job):
+        """One-time auto applies only to the next agent draft of the chosen todo."""
+        current = self.auto_once
+        if not current or current[0] != b.get("roomId") or not b.get("collab"):
+            return False
+        ident, room_id = b.get("identity"), b.get("roomId")
+        if not (isinstance(ident, list) and len(ident) == 3):
+            return False
+        try:
+            todo = self.inbox.todo(ident, room_id, current[1])
+            if todo is None:
+                return False
+            gen = self.inbox.local(ident, room_id, current[1]).get("gen") or {}
+            return gen.get("jobId") == job["jobId"]
+        except Problem:
+            return False
 
     def _finish(self, b, status, text=None):
         result = {k: b["job"][k] for k in ("roomId", "jobId", "revision")}
@@ -1086,6 +1226,12 @@ class AgentsClient:
             except Problem:
                 self.g.turn.reasons.append(Reason.SAFETY)
                 status = "blocked"
+        if b.get("collab") and b.get("identity") and b.get("roomId"):
+            # The one-time auto consent is consumed by this submission (auto or manual).
+            todo, _ = self._job_todo(b["identity"], b["roomId"], result["jobId"])
+            if todo is not None:
+                self._clear_auto_once(room=b["roomId"], todo=todo["todoId"])
+            self._inbox_before_result(b, result, status)
         b.update(result=dict(result, status=status), phase="sending")
         b.pop("draft", None)
         self._save()
@@ -1208,6 +1354,25 @@ class AgentsClient:
         if r["status"] == "ok":
             fields["text"] = r.get("text", "")
         ctx = {"key": b["key"], "kind": "result", "agentId": b["agentId"], "jobId": r["jobId"], "quiet": False}
+        if b.get("collab"):
+            self._inbox_mark_job(b, r["jobId"], attempted=True)
+        self._submit("room_result", fields, ctx)
+
+    def _resend_result(self, b, payload):
+        """Resend the exact stored room_result payload once after unsubmitted receipt."""
+        fields = {
+            "roomId": b["roomId"],
+            "agentsV2": True,
+            "agentId": b["agentId"],
+            "jobId": payload["jobId"],
+            "revision": payload["revision"],
+            "status": payload["status"],
+        }
+        if b.get("collab"):
+            fields["collabV1"] = True
+        if payload["status"] == "ok":
+            fields["text"] = payload.get("text", "")
+        ctx = {"key": b["key"], "kind": "result", "agentId": b["agentId"], "jobId": payload["jobId"], "quiet": False}
         self._submit("room_result", fields, ctx)
 
     # -- tick -----------------------------------------------------------------
@@ -1233,6 +1398,7 @@ class AgentsClient:
             return
         if self.now() < self.due:
             return
+        self._schedule_inbox()
         if self.queue:
             item = self.queue.pop(0)
             if item["kind"] == "list":
@@ -1242,6 +1408,31 @@ class AgentsClient:
                     "room_agents",
                     {"roomId": item["roomId"], "agentsV2": True, "collabV1": True},
                     {"kind": "probe", "roomId": item["roomId"], "quiet": False},
+                )
+            elif item["kind"] == "inbox":
+                self._submit(
+                    "room_inbox",
+                    {"roomId": item["roomId"], "agentsV2": True, "collabV1": True},
+                    {"kind": "inbox", "roomId": item["roomId"], "quiet": True},
+                )
+            elif item["kind"] == "decide":
+                self._send_decide(item)
+            elif item["kind"] == "receipt":
+                self._submit(
+                    "room_receipt",
+                    {
+                        "roomId": item["roomId"],
+                        "agentsV2": True,
+                        "collabV1": True,
+                        "jobId": item["jobId"],
+                    },
+                    {
+                        "kind": "receipt",
+                        "roomId": item["roomId"],
+                        "jobId": item["jobId"],
+                        "key": item.get("key"),
+                        "quiet": True,
+                    },
                 )
             else:
                 fields = {"roomId": item["roomId"], "agentsV2": True}
@@ -1306,8 +1497,14 @@ class AgentsClient:
                     if not b.get("attempted"):
                         b["attempted"] = True
                         self._save()
-                    self._send_result(b)
-                    return
+                        self._send_result(b)
+                        return
+                    if self._inbox_job_ledger(b, b["result"]["jobId"]) is None:
+                        self._send_result(b)
+                        return
+                    # The result has been attempted already: reconcile by receipt, never blind resend.
+                    self._ensure_receipt(b, b["result"]["jobId"])
+                    continue
             if not b.get("agentId"):
                 continue
             if b.get("due", 0) <= self.now():
@@ -1320,8 +1517,32 @@ class AgentsClient:
             return
         self.pending = None
         try:
-            data = future.result()
-            self._receive(op, ctx, data, started)
+            try:
+                data = future.result()
+            except (Problem, KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
+                if isinstance(exc, (Offline, Gone, Disconnected)):
+                    raise
+                # The call itself was refused or went unanswered: classify at the transport layer.
+                self._failed(op, ctx, exc)
+                return
+            try:
+                self._receive(op, ctx, data, started)
+            except (Problem, KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
+                if isinstance(exc, (Offline, Disconnected)):
+                    raise
+                if ctx.get("kind") == "decide":
+                    # An answer arrived but could not be validated or recorded. Whether the
+                    # server applied the decision is unknown now: keep the request id and the
+                    # sealed payload for reconciliation and never settle it as a refusal, or a
+                    # fresh request id could publish the same answer twice.
+                    if self._decide_unknown(ctx):
+                        self._inbox_note_room(
+                            ctx.get("roomId"),
+                            "提交响应与本地记录不一致，已停止重发，请核对公开记录",
+                        )
+                else:
+                    self._failed(op, ctx, exc)
+                return
             self.retry = 0
         except Disconnected:
             self.g.turn.reasons.append(Reason.AUTH)
@@ -1331,7 +1552,17 @@ class AgentsClient:
             self.retry = min(30, self.retry * 2 or 3)
             self.due = self.now() + self.retry
             kind = ctx.get("kind")
-            if kind == "mode":
+            if kind == "decide":
+                # Transport uncertainty: keep the exact request id and payload for replay.
+                self._decide_unknown(ctx)
+            elif kind == "inbox":
+                self.inbox_due[ctx.get("roomId")] = self.now() + INBOX_INTERVAL
+            elif kind == "receipt":
+                self.receipt_due[ctx.get("roomId")] = self.now() + RECEIPT_INTERVAL
+            elif kind == "result":
+                self._result_unknown(self.bindings.get(ctx.get("key")), ctx)
+                self.message = "网络异常，稍后重试"
+            elif kind == "mode":
                 b = self.bindings.get(ctx["key"])
                 if b is not None:
                     b["switch"] = None
@@ -1451,6 +1682,16 @@ class AgentsClient:
                 self._remove(b, "已在本机解绑")
         elif kind == "result":
             if b is not None and not b.get("stop"):
+                ledger = self._inbox_job_ledger(b, ctx.get("jobId"))
+                if ledger is not None:
+                    # A definite refusal (409 mapped) is terminal: no replay, settle the ledger.
+                    self._inbox_mark_job(
+                        b, ctx.get("jobId"), state="settled", receipt="invalid", noretry=True, payload=None
+                    )
+                    todo_id = ledger.get("todoId")
+                    if todo_id and b.get("identity") and b.get("roomId"):
+                        self._clear_todo_private(b["identity"], b["roomId"], todo_id)
+                        self._clear_auto_once(room=b["roomId"], todo=todo_id)
                 b["halted"] = True
                 self._note(
                     b["key"],
@@ -1468,9 +1709,17 @@ class AgentsClient:
                     notice=reason or "房间不可用，请刷新并核对权限或服务器版本",
                 )
                 self._save()
+                self._inbox_room_dead(b)
+        elif kind == "decide":
+            self._decide_failed(ctx, exc)
+        elif kind == "inbox":
+            self._inbox_failed(ctx, exc)
+        elif kind == "receipt":
+            self._receipt_failed(ctx, exc)
 
     def _remove(self, b, message=""):
         key = b["key"]
+        self._inbox_forget(b)
         self.bindings.pop(key, None)
         if self.selected == key:
             self.selected = None
@@ -1500,6 +1749,12 @@ class AgentsClient:
             self._handle_result(data, ctx)
         elif kind == "unbind":
             self._handle_unbind(data, ctx)
+        elif kind == "inbox":
+            self._handle_inbox(data, ctx)
+        elif kind == "decide":
+            self._handle_decide(data, ctx)
+        elif kind == "receipt":
+            self._handle_receipt(data, ctx)
 
     def _handle_list(self, data):
         rooms = data.get("rooms")
@@ -1897,11 +2152,21 @@ class AgentsClient:
         check(isinstance(data, dict) and data.get("ok") is True, "请求失败")
         if b.get("stop"):
             return
-        check(b.get("result") and b["result"]["jobId"] == ctx.get("jobId"), "请求失败")
-        self._close_result(b)
+        job_id = ctx.get("jobId")
+        ledger = self._inbox_job_ledger(b, job_id)
+        result = b.get("result")
+        if result and result["jobId"] == job_id:
+            self._close_result(b)
+        elif not (ledger and (ledger.get("payload") or {}).get("jobId") == job_id):
+            check(False, "请求失败")
+        if ledger is not None:
+            # Stored only: room_result ok means queued, never delivered. Receipt decides delivery.
+            self._inbox_mark_job(b, job_id, state="settled", attempted=True, receipt=None)
         self._note(b["key"], message="结果已入库，等待群内投递", notice="")
         b["due"] = 0
         self._save()
+        if ledger is not None:
+            self._queue_receipt(b["roomId"], job_id, b["key"])
 
     def _handle_unbind(self, data, ctx):
         b = self.bindings.get(ctx["key"])
@@ -1925,6 +2190,8 @@ class AgentsClient:
             b["availability"] = None
             self._apply_availability(b)
             return
+        if b.get("collab"):
+            self._inbox_room_sync(b, state, rev)
         if state == "active" and job is not None:
             check(
                 isinstance(job, dict)
@@ -1968,6 +2235,8 @@ class AgentsClient:
         if changed or state == "paused":
             self._invalidate(b)
             b["revision"] = rev
+            if changed and b.get("collab"):
+                self._inbox_revision_changed(b, rev)
             if state == "paused" and "retiring" in b:
                 b["retiring"].pop("until", None)
                 b["retiring"].pop("recheck", None)
@@ -1994,6 +2263,14 @@ class AgentsClient:
             self._save()
             if changed:
                 return
+        if (
+            b.get("collab")
+            and b.get("job")
+            and job is not None
+            and job.get("jobId") == b["job"]["jobId"]
+            and b["phase"] != "sending"
+        ):
+            self._inbox_job_hook(b, job)
         if b.get("job") and not b.get("attempted") and self.now() >= b.get("deadline", float("inf")):
             self.g.turn.reasons.append(Reason.TIMEOUT)
             b["done"] = b["job"]["jobId"]
@@ -2006,7 +2283,12 @@ class AgentsClient:
                 if not b.get("attempted"):
                     b["attempted"] = True
                     self._save()
-                self._send_result(b)
+                    self._send_result(b)
+                elif self._inbox_job_ledger(b, b["result"]["jobId"]) is None:
+                    self._send_result(b)
+                else:
+                    # Already attempted: never blind-resend; reconcile by receipt first.
+                    self._ensure_receipt(b, b["result"]["jobId"])
             return
         if b.get("job") and job != b["job"]:
             check(job is None or job["jobId"] != b["job"]["jobId"], "任务发生变化")
@@ -2016,6 +2298,9 @@ class AgentsClient:
         if not job or job["jobId"] == b.get("done"):
             if self._gated(b):
                 # Keep the device-availability warning visible until the device is usable again.
+                return
+            if self.todo_notes.get(b["key"]):
+                self._note(b["key"], message=self.todo_notes[b["key"]], todo=True)
                 return
             notice = self.notes.get(b["key"], ["", ""])[1]
             self._note(b["key"], message="" if notice else "等待群内点名")
@@ -2077,6 +2362,8 @@ class AgentsClient:
             row = self.store.group_state("job", job["jobId"])
             b.update(anchor=row["end"], draft=status.body, phase="preview")
             self._save()
+            if b.get("collab"):
+                self._inbox_mirror_draft(b, job, status.body)
             if self._automatic(b, job):
                 self._finish(b, "ok", status.body)
         elif status not in (Status.WAITING, Status.OFFLINE):
@@ -2115,6 +2402,18 @@ class AgentsClient:
             return self._topic_use(args)
         if op == "topic_watch":
             return self._topic_watch(args)
+        if op == "todo_enable":
+            return self._todo_enable(args)
+        if op == "todo_select":
+            return self._todo_select(args)
+        if op == "todo_save":
+            return self._todo_save(args)
+        if op == "todo_auto":
+            return self._todo_auto(args)
+        if op == "todo_decide":
+            return self._todo_decide(args)
+        if op == "todo_reconcile":
+            return self._todo_reconcile(args)
         if op in ("accept", "decline"):
             b = self._find(args.get("agentId"))
             if b is None and args.get("agentId") is None:
@@ -2155,6 +2454,7 @@ class AgentsClient:
             targets = [found]
         for b in targets:
             self._invalidate(b)
+            self._inbox_forget(b)
             b["auto"] = False
             b["auto_fence"] = None
             b["switch"] = None
@@ -2696,6 +2996,1315 @@ class AgentsClient:
             "next": self.now() + WATCH_INTERVAL,
         }
 
+    # -- private todos (B05) ---------------------------------------------------
+
+    def _device_until_ms(self):
+        until = self.tea.config.get("until")
+        return int(until * 1000) if isinstance(until, (int, float)) and until > 0 else 0
+
+    def _todo_binding(self, args):
+        key = args.get("key")
+        b = self.bindings.get(key) if key is not None else self.bindings.get(self.selected)
+        check(b is not None, "请先绑定话题 Agent")
+        check(b.get("collab") and b.get("agentId") and not b.get("pending"), "请先绑定话题 Agent")
+        return b
+
+    def _todo_identity(self, b):
+        d = self.tea.config
+        ident = self.g.identity
+        check(
+            isinstance(ident, list)
+            and ident == [d.get("site"), d.get("uid"), d.get("id")]
+            and ident == b.get("identity"),
+            "请核对本人身份和设备",
+        )
+        return list(ident)
+
+    def _todo_purge(self, identity):
+        try:
+            res = self.inbox.purge(identity, self.now(), self._device_until_ms())
+        except Problem:
+            return
+        if res.get("staged_expired"):
+            for b in self.bindings.values():
+                if b.get("collab") and b.get("identity") == identity:
+                    self._note(b["key"], message="暂存已过期，请重新生成", notice="")
+                    break
+
+    def _todo_identity_for(self, room_id, key=None):
+        b = self.bindings.get(key) if key else None
+        if b is None:
+            b = next(
+                (
+                    x
+                    for x in self.bindings.values()
+                    if x.get("roomId") == room_id and x.get("collab") and x.get("identity")
+                ),
+                None,
+            )
+        if b is not None and isinstance(b.get("identity"), list) and len(b["identity"]) == 3:
+            return list(b["identity"]), b
+        return None, None
+
+    def _binding_by_agent(self, room_id, agent_id):
+        if not agent_id:
+            return None
+        return next(
+            (
+                x
+                for x in self.bindings.values()
+                if x.get("roomId") == room_id and x.get("agentId") == agent_id
+            ),
+            None,
+        )
+
+    def _inbox_note_room(self, room_id, message, notice="", b=None):
+        b = b or next(
+            (x for x in self.bindings.values() if x.get("roomId") == room_id and x.get("collab")),
+            None,
+        )
+        if b is not None:
+            self._note(b["key"], message=message, notice=notice, todo=True)
+            if message:
+                self.todo_notes[b["key"]] = message
+            else:
+                self.todo_notes.pop(b["key"], None)
+        else:
+            self.message = message
+
+    def _eligible_agents(self, b, todo):
+        room_id = b.get("roomId")
+        rows = self.server.get(room_id) or []
+        out = []
+        for other in self.bindings.values():
+            if other.get("roomId") != room_id or not other.get("collab") or not other.get("agentId"):
+                continue
+            if other.get("identity") != b.get("identity"):
+                continue
+            if other.get("stop") or other.get("halted") or other.get("pending"):
+                continue
+            if other.get("availability") != "online":
+                continue
+            mine = [r for r in rows if r.get("agentId") == other["agentId"]]
+            if not mine:
+                # Collab rows live on the binding itself; legacy rows live in the room list.
+                mine = [r for r in (other.get("rows") or []) if r.get("agentId") == other["agentId"]]
+                if not mine or any(r.get("availability") != "online" for r in mine):
+                    continue
+            elif any(r.get("state") != "active" for r in mine):
+                continue
+            topics = other.get("topicIds") or []
+            if topics and todo["topicId"] not in topics:
+                continue
+            out.append(other["agentId"])
+        return sorted(set(out))
+
+    # -- inbox polling and reconciliation --------------------------------------
+
+    def _queue_inbox(self, room_id):
+        if any(q.get("kind") == "inbox" and q.get("roomId") == room_id for q in self.queue):
+            return
+        if self.pending and self.pending[1].get("kind") == "inbox" and self.pending[1].get("roomId") == room_id:
+            return
+        self.queue.append({"kind": "inbox", "roomId": room_id, "quiet": True})
+
+    def _queue_decide(self, identity, room_id, request_id):
+        led = self.inbox.ledger(identity, room_id, request_id)
+        if led is None:
+            return
+        self.decide_due[room_id] = self.now() + RECEIPT_INTERVAL
+        if self.pending and self.pending[1].get("requestId") == request_id:
+            return
+        if any(q.get("kind") == "decide" and q.get("requestId") == request_id for q in self.queue):
+            return
+        self.queue.insert(
+            0,
+            {
+                "kind": "decide",
+                "roomId": room_id,
+                "requestId": request_id,
+                "todoId": led.get("todoId"),
+                "identity": list(identity),
+                "quiet": False,
+            },
+        )
+
+    def _queue_receipt(self, room_id, job_id, key=None):
+        self.receipt_due[room_id] = self.now() + RECEIPT_INTERVAL
+        if any(
+            q.get("kind") == "receipt" and q.get("roomId") == room_id and q.get("jobId") == job_id
+            for q in self.queue
+        ):
+            return
+        if self.pending and self.pending[1].get("kind") == "receipt" and self.pending[1].get("jobId") == job_id:
+            return
+        self.queue.append(
+            {"kind": "receipt", "roomId": room_id, "jobId": job_id, "key": key, "quiet": True}
+        )
+
+    def _schedule_inbox(self):
+        now = self.now()
+        for b in self.bindings.values():
+            if not (b.get("collab") and b.get("identity") and b.get("roomId") and b.get("agentId")):
+                continue
+            if b.get("pending") or b.get("stop"):
+                continue
+            ident, room = b["identity"], b["roomId"]
+            try:
+                rec = self.inbox.room(ident, room)
+            except Problem:
+                continue
+            if not rec.get("enabled"):
+                continue
+            if now >= self.inbox_due.get(room, 0):
+                self.inbox_due[room] = now + INBOX_INTERVAL
+                self._queue_inbox(room)
+            if now < self.receipt_due.get(room, 0):
+                continue
+            jobs = self._receipt_jobs(ident, room)
+            if jobs:
+                self._queue_receipt(room, jobs[0])
+            ledgers = self._replay_ledgers(ident, room)
+            if ledgers:
+                self._queue_decide(ident, room, ledgers[0])
+
+    def _replay_ledgers(self, identity, room_id):
+        try:
+            rec = self.inbox.room(identity, room_id)
+            if not rec.get("enabled") or not rec.get("available") or rec.get("state") != "active":
+                return []
+            if self.g.stopped():
+                return []
+            out = []
+            for request_id, led in self.inbox.ledgers(identity, room_id):
+                if led.get("state") not in ("sending", "unknown") or not led.get("todoId"):
+                    continue
+                if self.pending and self.pending[1].get("requestId") == request_id:
+                    continue
+                if any(q.get("kind") == "decide" and q.get("requestId") == request_id for q in self.queue):
+                    continue
+                b = self._binding_by_agent(room_id, led.get("agentId")) or next(
+                    (x for x in self.bindings.values() if x.get("roomId") == room_id and x.get("collab")),
+                    None,
+                )
+                if b is None or b.get("availability") != "online" or b.get("stop") or b.get("halted"):
+                    continue
+                out.append(request_id)
+            return out
+        except Problem:
+            return []
+
+    def _receipt_jobs(self, identity, room_id):
+        out = []
+        if self.g.stopped():
+            return out
+        try:
+            jobs = self.inbox.jobs(identity, room_id)
+        except Problem:
+            return out
+        for job_id, rec in jobs:
+            if rec.get("delivered") or rec.get("noretry") or rec.get("receipt") == "invalid":
+                continue
+            needs = rec.get("state") in ("unknown", "settled") or (
+                rec.get("state") == "sending" and rec.get("attempted")
+            )
+            if not needs:
+                continue
+            if self.pending and self.pending[1].get("kind") == "result" and self.pending[1].get("jobId") == job_id:
+                continue
+            out.append(job_id)
+        return out
+
+    def _ensure_receipt(self, b, job_id):
+        self._inbox_mark_job(b, job_id, attempted=True)
+        self._queue_receipt(b["roomId"], job_id, b["key"])
+
+    def _inbox_job_ledger(self, b, job_id):
+        ident, room = b.get("identity"), b.get("roomId")
+        if not (isinstance(ident, list) and len(ident) == 3 and room and b.get("collab") and job_id):
+            return None
+        try:
+            return self.inbox.job(ident, room, job_id)
+        except Problem:
+            return None
+
+    def _inbox_mark_job(self, b, job_id, **fields):
+        ident, room = b.get("identity"), b.get("roomId")
+        if not (isinstance(ident, list) and len(ident) == 3 and room and job_id):
+            return None
+        try:
+            with self.store.group_write():
+                rec = self.inbox.job(ident, room, job_id)
+                if rec is None:
+                    return None
+                rec.update(fields)
+                self.inbox.put_job_unlocked(ident, room, job_id, rec)
+                return rec
+        except Problem:
+            return None
+
+    def _result_unknown(self, b, ctx):
+        if b is None:
+            return
+        job_id = ctx.get("jobId")
+        if self._inbox_job_ledger(b, job_id) is None:
+            return
+        self._inbox_mark_job(b, job_id, state="unknown", attempted=True, receipt=None)
+        self.receipt_due[b["roomId"]] = self.now()
+
+    def _job_todo(self, identity, room_id, job_id):
+        try:
+            for todo in self.inbox.todos(identity, room_id):
+                local = self.inbox.local(identity, room_id, todo["todoId"])
+                gen = local.get("gen") or {}
+                if gen.get("jobId") == job_id:
+                    return todo, local
+        except Problem:
+            return None, None
+        return None, None
+
+    def _inbox_before_result(self, b, result, status="ok"):
+        ident, room = b.get("identity"), b.get("roomId")
+        if not (isinstance(ident, list) and len(ident) == 3 and room and b.get("collab")):
+            return
+        try:
+            todo, _ = self._job_todo(ident, room, result["jobId"])
+            if todo is None:
+                return
+            job_id = result["jobId"]
+            payload = {k: result[k] for k in ("roomId", "jobId", "revision")}
+            payload["status"] = status
+            if status == "ok" and "text" in result:
+                payload["text"] = result["text"]
+            digest = hashlib.sha256(pack({"action": "result", **payload})).hexdigest()
+            now = self.now()
+            with self.store.group_write():
+                existing = self.inbox.job(ident, room, job_id)
+                if existing is None:
+                    self.inbox.put_job_unlocked(
+                        ident,
+                        room,
+                        job_id,
+                        {
+                            "todoId": todo["todoId"],
+                            "agentId": b.get("agentId"),
+                            "revision": result["revision"],
+                            "digest": digest,
+                            "state": "sending",
+                            "attempted": False,
+                            "payload": payload,
+                            "receipt": None,
+                            "delivered": False,
+                            "noretry": False,
+                            "resends": 0,
+                            "at": now,
+                        },
+                    )
+                local = self.inbox.local(ident, room, todo["todoId"])
+                publish = local.get("publish") or {}
+                self.inbox.put_local_unlocked(
+                    ident,
+                    room,
+                    todo["todoId"],
+                    {
+                        "publish": {
+                            "action": publish.get("action", "useAgent"),
+                            "requestId": publish.get("requestId"),
+                            "invitationRevision": publish.get("invitationRevision"),
+                            "state": "sending",
+                            "at": now,
+                        }
+                    },
+                )
+        except Problem:
+            return
+
+    def _inbox_mirror_draft(self, b, job, body):
+        ident, room = b.get("identity"), b.get("roomId")
+        if not (isinstance(ident, list) and len(ident) == 3 and room and b.get("collab")):
+            return
+        try:
+            todo, _ = self._job_todo(ident, room, job["jobId"])
+            if todo is None:
+                return
+            with self.store.group_write():
+                rec = self.inbox.room(ident, room)
+                if not rec.get("enabled"):
+                    return
+                local = self.inbox.local(ident, room, todo["todoId"])
+                existing = local.get("draft")
+                if existing and existing.get("origin") == "manual":
+                    return  # a manual draft is never overwritten by an agent draft
+                now = self.now()
+                draft = {
+                    "text": body,
+                    "origin": "agent",
+                    "jobId": job["jobId"],
+                    "baseRevision": job["revision"],
+                    "seqs": sorted(e["seq"] for e in job["events"]),
+                    "edited": False,
+                    "stale": False,
+                    "missing": [],
+                    "stagedAt": int(now),
+                    "stagedUntilMs": staged_until(todo, rec, self._device_until_ms()),
+                }
+                self.inbox.put_local_unlocked(ident, room, todo["todoId"], {"draft": draft})
+        except Problem:
+            return
+
+    def _inbox_room_sync(self, b, state, rev):
+        ident, room_id = b.get("identity"), b.get("roomId")
+        if not (isinstance(ident, list) and len(ident) == 3 and room_id):
+            return
+        try:
+            rec = self.inbox.room(ident, room_id)
+            if not rec.get("enabled"):
+                return
+            fields = {"state": state, "revision": max(rec.get("revision") or 0, rev)}
+            if b.get("label"):
+                fields["label"] = b["label"]
+            if b.get("expiresAtMs"):
+                fields["expiresAtMs"] = b["expiresAtMs"]
+            with self.store.group_write():
+                self.inbox.put_room_unlocked(ident, room_id, **fields)
+        except Problem:
+            return
+        if state == "paused":
+            self._clear_auto_once(room=room_id)
+
+    def _inbox_revision_changed(self, b, rev):
+        ident, room_id = b.get("identity"), b.get("roomId")
+        if not (isinstance(ident, list) and len(ident) == 3 and room_id):
+            return
+        self._clear_auto_once(room=room_id)
+        try:
+            with self.store.group_write():
+                if not self.inbox.room(ident, room_id).get("enabled"):
+                    return
+                for todo in self.inbox.todos(ident, room_id):
+                    todo_id = todo["todoId"]
+                    if self.store.group_state("inbox_local", [*ident, room_id, todo_id]) is None:
+                        continue
+                    local = self.inbox.local(ident, room_id, todo_id)
+                    draft = local.get("draft")
+                    fields = {}
+                    if draft and draft.get("origin") == "agent":
+                        # An interrupted generation's draft is dead: never sent.
+                        fields.update(draft=None, gen=None)
+                    elif draft and draft.get("baseRevision") != rev:
+                        fields["draft"] = dict(draft, stale=True)
+                    if fields:
+                        self.inbox.put_local_unlocked(ident, room_id, todo_id, fields)
+        except Problem:
+            return
+
+    def _inbox_room_dead(self, b):
+        """A poll failure proved the room/agent unusable: clear private drafts, keep ledgers."""
+        ident, room_id = b.get("identity"), b.get("roomId")
+        if not (isinstance(ident, list) and len(ident) == 3 and room_id and b.get("collab")):
+            return
+        self._clear_auto_once(room=room_id)
+        try:
+            self.inbox.clear_room(ident, room_id, disable=False)
+        except Problem:
+            pass
+
+    def _inbox_job_hook(self, b, job):
+        """Save this job's public material and associate the unique matching todo."""
+        ident, room_id = b.get("identity"), b.get("roomId")
+        if not (isinstance(ident, list) and len(ident) == 3 and room_id):
+            return
+        fresh_notice = []
+        try:
+            if not self.inbox.room(ident, room_id).get("enabled"):
+                return
+            topic = b.get("runTopic")
+            events = sorted(
+                (
+                    {"seq": e["seq"], "actor": e["actor"], "text": e["text"]}
+                    for e in job["events"]
+                ),
+                key=lambda e: e["seq"],
+            )
+            seqs = [e["seq"] for e in events]
+            now = self.now()
+            with self.store.group_write():
+                todos = self.inbox.todos(ident, room_id)
+                matching = [t for t in todos if topic and t["topicId"] == topic]
+                cands = []
+                for todo in matching:
+                    local = self.inbox.local(ident, room_id, todo["todoId"])
+                    pub = local.get("publish") or {}
+                    gen = local.get("gen") or {}
+                    if (
+                        todo["state"] == "accepted"
+                        and pub.get("action") == "useAgent"
+                        and not gen.get("jobId")
+                    ):
+                        cands.append(todo)
+                associated = None
+                if len(cands) == 1:
+                    associated = cands[0]
+                    local = self.inbox.local(ident, room_id, associated["todoId"])
+                    if not (local.get("gen") or {}).get("jobId"):
+                        self.inbox.put_local_unlocked(
+                            ident,
+                            room_id,
+                            associated["todoId"],
+                            {
+                                "gen": {
+                                    "jobId": job["jobId"],
+                                    "revision": job["revision"],
+                                    "topicId": topic,
+                                    "phase": "linked",
+                                }
+                            },
+                        )
+                elif len(cands) > 1:
+                    self.inbox_ambiguous.add(room_id)
+                if len(matching) <= 1 or associated is not None:
+                    target = associated or (matching[0] if len(matching) == 1 else None)
+                else:
+                    target = None
+                if target is not None:
+                    todo_id = target["todoId"]
+                    local = self.inbox.local(ident, room_id, todo_id)
+                    fields = {}
+                    merged = {e["seq"]: e for e in (local.get("material") or [])}
+                    changed_material = False
+                    for e in events:
+                        if merged.get(e["seq"]) != e:
+                            merged[e["seq"]] = e
+                            changed_material = True
+                    material = [merged[k] for k in sorted(merged)]
+                    if changed_material or local.get("material") is None:
+                        fields["material"] = material
+                    pub_seq = target.get("publicSeq")
+                    if pub_seq is not None:
+                        q = local.get("question")
+                        if not q or q.get("seq") != pub_seq:
+                            hit = next((e for e in material if e["seq"] == pub_seq), None)
+                            if hit is not None:
+                                fields["question"] = {"seq": pub_seq, "text": hit["text"]}
+                    draft = local.get("draft")
+                    if draft:
+                        seen = set(draft.get("seqs") or [])
+                        fresh = [s for s in seqs if s not in seen]
+                        if fresh:
+                            missing = sorted(set(draft.get("missing") or []) | set(fresh))
+                            if not draft.get("stale") or missing != list(draft.get("missing") or []):
+                                fields["draft"] = dict(draft, stale=True, missing=missing)
+                            fresh_notice = missing
+                    if fields:
+                        self.inbox.put_local_unlocked(ident, room_id, todo_id, fields)
+        except Problem:
+            return
+        if fresh_notice:
+            self._inbox_note_room(
+                room_id,
+                "草稿未含最新追加/替换（seq "
+                + "、".join(str(s) for s in fresh_notice)
+                + "），可继续按原稿确认或清除后重做",
+            )
+
+    # -- inbox handlers --------------------------------------------------------
+
+    def _handle_inbox(self, data, ctx):
+        room_id = ctx["roomId"]
+        identity, b = self._todo_identity_for(room_id)
+        check(identity is not None, "待办身份无效")
+        inbox = parse_inbox(data)
+        now = self.now()
+        with self.store.group_write():
+            rec = self.inbox.room(identity, room_id)
+            if not rec.get("enabled"):
+                return
+            changes = self.inbox.merge_unlocked(identity, room_id, inbox, now)
+            self.inbox.put_room_unlocked(identity, room_id, available=True)
+            purged = self.inbox.purge_room_unlocked(identity, room_id, now, self._device_until_ms())
+        self.inbox_waiting[room_id] = inbox["waiting"]
+        self.inbox_due[room_id] = now + INBOX_INTERVAL
+        if changes["revision"]:
+            self._clear_auto_once(room=room_id)
+        for todo_id in [*changes["cleared"], *changes["done"], *changes["removed"]]:
+            self._clear_auto_once(room=room_id, todo=todo_id)
+        if changes["stale"]:
+            self._inbox_note_room(room_id, "要求已变化，请核对后重新确认")
+        if purged["staged_expired"]:
+            self._inbox_note_room(room_id, "暂存已过期，请重新生成")
+
+    def _store_invitation_unlocked(self, identity, room_id, inv, now):
+        todo_id = inv["todoId"]
+        if inv["state"] == "done":
+            self.inbox.remove_todo_unlocked(identity, room_id, todo_id)
+            return
+        old = self.inbox.todo(identity, room_id, todo_id) or {}
+        room = self.inbox.room(identity, room_id)
+        stored = self.store.group_state("inbox_local", [*identity, room_id, todo_id]) is not None
+        local = self.inbox.local(identity, room_id, todo_id)
+        dirty = not stored
+        if old and old.get("revision") != inv["revision"]:
+            draft = local.get("draft")
+            if draft and draft.get("origin") == "agent":
+                local.update(draft=None, gen=None)
+                dirty = True
+            elif draft and draft.get("baseRevision") != inv["revision"]:
+                local["draft"] = dict(draft, stale=True)
+                dirty = True
+        pub = inv.get("publicSeq")
+        if pub is not None:
+            q = local.get("question")
+            if not q or q.get("seq") != pub:
+                hit = next((e for e in (local.get("material") or []) if e.get("seq") == pub), None)
+                if hit is not None:
+                    local["question"] = {"seq": pub, "text": hit["text"]}
+                    dirty = True
+        audience = {
+            "roomId": room_id,
+            "label": room.get("label") or "",
+            "topicId": inv["topicId"],
+            "visibility": "room_public",
+        }
+        if local.get("audience") != audience:
+            local["audience"] = audience
+            dirty = True
+        if inv["state"] in TERMINAL_STATES and any(
+            local.get(k) is not None for k in ("draft", "gen", "question", "material")
+        ):
+            local.update(draft=None, gen=None, question=None, material=None)
+            dirty = True
+        if dirty:
+            self.inbox.put_local_unlocked(identity, room_id, todo_id, local)
+        self.inbox.put_todo_unlocked(identity, room_id, inv, now)
+
+    def _settle_ledger_unlocked(self, identity, room_id, request_id, code=None, seq=None):
+        led = self.inbox.ledger(identity, room_id, request_id)
+        if led is None:
+            return None
+        rec = {k: led.get(k) for k in ("todoId", "action", "digest", "expectedRevision")}
+        rec.update(
+            state="settled",
+            resultCode=code if code is not None else led.get("resultCode"),
+            at=self.now(),
+        )
+        if seq is not None:
+            rec["seq"] = seq
+        self.inbox.put_ledger_unlocked(identity, room_id, request_id, rec)
+        todo_id = led.get("todoId")
+        if todo_id and code in (
+            "denied",
+            "closed",
+            "expired",
+            "conflict",
+            "unavailable",
+            "rejected",
+            "stale_revision",
+        ):
+            local = self.inbox.local(identity, room_id, todo_id)
+            pub = local.get("publish") or {}
+            if pub.get("requestId") == request_id:
+                npub = {k: pub[k] for k in ("action", "requestId", "invitationRevision") if k in pub}
+                npub.update(state="rejected", code=code, at=self.now())
+                self.inbox.put_local_unlocked(identity, room_id, todo_id, {"publish": npub})
+        return rec
+
+    def _settle_ledger(self, identity, room_id, request_id, code=None, seq=None):
+        try:
+            with self.store.group_write():
+                return self._settle_ledger_unlocked(identity, room_id, request_id, code, seq)
+        except Problem:
+            return None
+
+    def _clear_todo_private(self, identity, room_id, todo_id):
+        try:
+            with self.store.group_write():
+                self.inbox.clear_todo_private_unlocked(identity, room_id, todo_id)
+        except Problem:
+            pass
+
+    def _decide_unknown(self, ctx):
+        identity, room_id, request_id = (
+            ctx.get("identity"),
+            ctx.get("roomId"),
+            ctx.get("requestId"),
+        )
+        if not (identity and room_id and request_id):
+            return False
+        try:
+            with self.store.group_write():
+                led = self.inbox.ledger(identity, room_id, request_id)
+                if led is None or led.get("state") == "settled":
+                    return False
+                led["state"] = "unknown"
+                self.inbox.put_ledger_unlocked(identity, room_id, request_id, led)
+                todo_id = led.get("todoId")
+                if todo_id:
+                    local = self.inbox.local(identity, room_id, todo_id)
+                    pub = local.get("publish") or {}
+                    if pub.get("requestId") == request_id and pub.get("state") == "sending":
+                        self.inbox.put_local_unlocked(
+                            identity, room_id, todo_id, {"publish": dict(pub, state="unknown")}
+                        )
+        except Problem:
+            return False
+        self.decide_due[room_id] = self.now() + RECEIPT_INTERVAL
+        # Replays are paced by receipt_due, the clock _schedule_inbox actually reads.
+        self.receipt_due[room_id] = self.now() + RECEIPT_INTERVAL
+        self._inbox_note_room(room_id, "提交结果未确认，正在核对原提交（不会换号补发）")
+        return True
+
+    def _decide_failed(self, ctx, exc):
+        identity, room_id, request_id = (
+            ctx.get("identity"),
+            ctx.get("roomId"),
+            ctx.get("requestId"),
+        )
+        if not (identity and room_id and request_id):
+            return
+        reason = str(exc) if isinstance(exc, Problem) and str(exc) else ""
+        if isinstance(exc, Gone):
+            # 404: not executed or the todo/capability is gone. Never replay.
+            self._settle_ledger(identity, room_id, request_id, code="unavailable")
+            self._inbox_note_room(room_id, "服务端未找到该待办或待办能力未开启，请刷新后核对")
+            return
+        if isinstance(exc, Problem) and reason in DECIDE_REFUSALS:
+            # A definite transport-level refusal (400/403/422 or not connected): not executed,
+            # settle and never replay.
+            self._settle_ledger(identity, room_id, request_id, code="rejected")
+            self._inbox_note_room(room_id, reason)
+            return
+        # Anything else is uncertain: a 409-style refusal, or a Problem raised by tea.API.post
+        # after a 200 answer (e.g. "茶室返回格式错误" / "茶室返回内容过长"), where the server may
+        # already have applied the decision. Keep the request id and sealed payload for
+        # reconciliation and never settle it as refused, or a fresh id could publish twice.
+        if self._decide_unknown(ctx):
+            self._inbox_note_room(room_id, "提交响应与本地记录不一致，已停止重发，请核对公开记录")
+
+    def _inbox_failed(self, ctx, exc):
+        room_id = ctx.get("roomId")
+        identity, b = self._todo_identity_for(room_id)
+        message = "服务端未启用待办能力或房间不可用，待办已暂停"
+        if identity is None:
+            self.message = message
+            return
+        dead = False
+        try:
+            with self.store.group_write():
+                rec = self.inbox.room(identity, room_id)
+                if not rec.get("enabled"):
+                    return
+                self.inbox.put_room_unlocked(identity, room_id, available=False)
+                dead = rec.get("state") == "ended" or any(
+                    x.get("roomId") == room_id and (x.get("halted") or x.get("stop"))
+                    for x in self.bindings.values()
+                )
+        except Problem:
+            pass
+        if dead:
+            # Room/agent proved unusable: clear private drafts, keep pending ledger keys.
+            try:
+                self.inbox.clear_room(identity, room_id, disable=False)
+            except Problem:
+                pass
+            self._clear_auto_once(room=room_id)
+        self.inbox_due[room_id] = self.now() + INBOX_INTERVAL
+        self._inbox_note_room(room_id, message)
+
+    def _receipt_failed(self, ctx, exc):
+        room_id, job_id = ctx.get("roomId"), ctx.get("jobId")
+        identity, b = self._todo_identity_for(room_id, ctx.get("key"))
+        if identity is None:
+            return
+        if isinstance(exc, Gone):
+            # Cannot reconcile: keep the ledger, stop automatic resend, ask for manual check.
+            try:
+                with self.store.group_write():
+                    rec = self.inbox.job(identity, room_id, job_id)
+                    if rec is not None:
+                        rec.update(noretry=True, at=self.now())
+                        self.inbox.put_job_unlocked(identity, room_id, job_id, rec)
+            except Problem:
+                pass
+            self._inbox_note_room(room_id, "无法核对原回执，已停止自动重发，请人工核对公开记录")
+        else:
+            self.receipt_due[room_id] = self.now() + RECEIPT_INTERVAL
+
+    def _handle_decide(self, data, ctx):
+        identity, room_id, request_id, todo_id = (
+            ctx.get("identity"),
+            ctx.get("roomId"),
+            ctx.get("requestId"),
+            ctx.get("todoId"),
+        )
+        if not identity:
+            identity, _ = self._todo_identity_for(room_id)
+        if not (isinstance(identity, list) and len(identity) == 3 and room_id and request_id):
+            return
+        led = self.inbox.ledger(identity, room_id, request_id)
+        if led is None:
+            return
+        decision = parse_decision(data)
+        result, inv = decision["result"], decision["invitation"]
+        todo = self.inbox.todo(identity, room_id, todo_id) or {}
+        topic_id = todo.get("topicId") or led.get("topicId")
+        if not (
+            result["requestId"] == request_id
+            and result["roomId"] == room_id
+            and topic_id is not None
+            and result["topicId"] == topic_id
+            and inv["todoId"] == todo_id
+            and inv["roomId"] == room_id
+            and inv["ownerUid"] == identity[1]
+        ):
+            # Cross-check failed: never resend, keep as unknown, ask for manual reconciliation.
+            if self._decide_unknown(ctx):
+                self._inbox_note_room(
+                    room_id, "提交响应与本地记录不一致，已停止重发，请核对公开记录"
+                )
+            return
+        code = result["code"]
+        now = self.now()
+        action = led.get("action")
+        if code in ("ok", "replayed"):
+            seq = result.get("seq")
+            with self.store.group_write():
+                self._store_invitation_unlocked(identity, room_id, inv, now)
+                self._settle_ledger_unlocked(identity, room_id, request_id, code=code, seq=seq)
+                if inv["state"] != "done":
+                    local = self.inbox.local(identity, room_id, todo_id)
+                    fields = {}
+                    if action == "reply":
+                        fields["draft"] = None
+                        fields["publish"] = {
+                            "action": "reply",
+                            "requestId": request_id,
+                            "invitationRevision": led.get("expectedRevision"),
+                            "state": "published",
+                            "seq": seq,
+                            "code": code,
+                            "at": now,
+                        }
+                    elif action == "useAgent":
+                        fields["draft"] = None
+                        fields["gen"] = None
+                        fields["publish"] = {
+                            "action": "useAgent",
+                            "requestId": request_id,
+                            "invitationRevision": led.get("expectedRevision"),
+                            "state": "submitted",
+                            "code": code,
+                            "at": now,
+                        }
+                    elif action == "later":
+                        draft = local.get("draft")
+                        if draft:
+                            rec = self.inbox.room(identity, room_id)
+                            until = staged_until(inv, rec, self._device_until_ms())
+                            fields["draft"] = dict(draft, stagedAt=int(now), stagedUntilMs=until)
+                        fields["publish"] = {
+                            "action": "later",
+                            "requestId": request_id,
+                            "invitationRevision": led.get("expectedRevision"),
+                            "state": "staged",
+                            "code": code,
+                            "at": now,
+                        }
+                    else:  # decline / withdraw clear the draft; released agent jobs keep running
+                        fields["draft"] = None
+                        fields["gen"] = None
+                    if fields:
+                        self.inbox.put_local_unlocked(identity, room_id, todo_id, fields)
+            self._clear_auto_once(room=room_id, todo=todo_id)
+            if action == "reply":
+                if code == "replayed":
+                    message = (
+                        f"原提交已送达，未重复发送（seq {seq}）"
+                        if seq is not None
+                        else "原提交已送达，未重复发送"
+                    )
+                else:
+                    message = f"已公开发送（seq {seq}）" if seq is not None else "已公开发送"
+            elif action == "useAgent":
+                message = "已交由本机 Agent 代答，等待本轮结果"
+            elif action == "later":
+                message = "已暂缓，草稿保留在本机，暂缓期间不会提交"
+            elif action == "decline":
+                message = "已拒发，草稿已清除"
+            else:
+                message = "已撤回，草稿已清除"
+            self._inbox_note_room(room_id, message)
+        elif code == "stale_revision":
+            try:
+                with self.store.group_write():
+                    self._store_invitation_unlocked(identity, room_id, inv, now)
+                    self._settle_ledger_unlocked(
+                        identity, room_id, request_id, code="stale_revision"
+                    )
+                    local = self.inbox.local(identity, room_id, todo_id)
+                    draft = local.get("draft")
+                    if draft and not draft.get("stale"):
+                        self.inbox.put_local_unlocked(
+                            identity, room_id, todo_id, {"draft": dict(draft, stale=True)}
+                        )
+            except Problem:
+                pass
+            self._clear_auto_once(room=room_id, todo=todo_id)
+            self._inbox_note_room(room_id, "要求已变化，请核对后重新确认")
+        elif code in ("denied", "closed", "expired"):
+            try:
+                with self.store.group_write():
+                    self._store_invitation_unlocked(identity, room_id, inv, now)
+                    self.inbox.clear_todo_private_unlocked(identity, room_id, todo_id)
+                    self._settle_ledger_unlocked(identity, room_id, request_id, code=code)
+            except Problem:
+                pass
+            self._clear_auto_once(room=room_id, todo=todo_id)
+            message = {
+                "denied": "服务端不允许该待办操作，请核对当前状态",
+                "closed": "房间已暂停或已关闭，待办未提交成功",
+                "expired": "待办已过期，未提交成功",
+            }[code]
+            self._inbox_note_room(room_id, message)
+        elif code == "conflict":
+            try:
+                with self.store.group_write():
+                    self._store_invitation_unlocked(identity, room_id, inv, now)
+                    self._settle_ledger_unlocked(identity, room_id, request_id, code="conflict")
+            except Problem:
+                pass
+            self._inbox_note_room(room_id, "同一提交编号内容不一致，请核对公开记录后处理")
+        else:
+            # uncertain: identical handling to unknown — only an identical replay is allowed.
+            self._decide_unknown(ctx)
+
+    def _handle_receipt(self, data, ctx):
+        room_id, job_id = ctx["roomId"], ctx["jobId"]
+        receipt = parse_receipt(data)
+        check(receipt["jobId"] == job_id, "回执格式错误")
+        identity, fallback = self._todo_identity_for(room_id, ctx.get("key"))
+        check(identity is not None, "待办身份无效")
+        rec = self.inbox.job(identity, room_id, job_id)
+        if rec is None:
+            return
+        b = self._binding_by_agent(room_id, rec.get("agentId")) or fallback
+        state = receipt["state"]
+        now = self.now()
+        todo_id = rec.get("todoId")
+        if state == "delivered":
+            seq = receipt.get("seq")
+            try:
+                with self.store.group_write():
+                    rec2 = self.inbox.job(identity, room_id, job_id)
+                    rec2.update(
+                        state="settled",
+                        receipt="delivered",
+                        delivered=True,
+                        noretry=True,
+                        payload=None,
+                        at=now,
+                    )
+                    if seq is not None:
+                        rec2["seq"] = seq
+                    self.inbox.put_job_unlocked(identity, room_id, job_id, rec2)
+                    if todo_id:
+                        self.inbox.remove_todo_unlocked(identity, room_id, todo_id)
+            except Problem:
+                pass
+            if b is not None and (
+                (b.get("job") or {}).get("jobId") == job_id
+                or (b.get("result") or {}).get("jobId") == job_id
+            ):
+                self._close_job(b, job_id)
+                self._save()
+            self._clear_auto_once(room=room_id, todo=todo_id)
+            message = f"已送达（seq {seq}）" if seq is not None else "已送达"
+            if b is not None and not b.get("stop"):
+                self._inbox_note_room(room_id, message, b=b)
+            else:
+                self.message = message
+        elif state == "checking":
+            prev = rec.get("receipt")
+            try:
+                with self.store.group_write():
+                    rec2 = self.inbox.job(identity, room_id, job_id)
+                    rec2.update(receipt="checking", at=now)
+                    self.inbox.put_job_unlocked(identity, room_id, job_id, rec2)
+            except Problem:
+                pass
+            self.receipt_due[room_id] = now + RECEIPT_INTERVAL
+            if prev != "checking":
+                message = "结果待送达或回执不明，正在按原提交核对（不会重复发送）"
+                if b is not None and not b.get("stop"):
+                    self._inbox_note_room(room_id, message, b=b)
+                else:
+                    self.message = message
+        elif state == "unsubmitted":
+            payload = rec.get("payload")
+            can = (
+                b is not None
+                and not b.get("stop")
+                and not b.get("halted")
+                and not self.g.stopped()
+                and isinstance(payload, dict)
+                and payload.get("jobId") == job_id
+                and b.get("agentId") == rec.get("agentId")
+                and int(rec.get("resends") or 0) == 0
+                and self.pending is None
+            )
+            try:
+                with self.store.group_write():
+                    rec2 = self.inbox.job(identity, room_id, job_id)
+                    rec2.update(receipt="unsubmitted", attempted=True, at=now)
+                    if can:
+                        rec2["state"] = "sending"
+                        rec2["resends"] = int(rec2.get("resends") or 0) + 1
+                        rec2["receipt"] = None
+                    else:
+                        rec2["noretry"] = True
+                    self.inbox.put_job_unlocked(identity, room_id, job_id, rec2)
+            except Problem:
+                can = False
+            if can:
+                b["result"] = deepcopy(payload)
+                self._resend_result(b, payload)
+                self._inbox_note_room(room_id, "原提交未入库，正在原样重发一次", b=b)
+            else:
+                self._inbox_note_room(room_id, "原提交未入库，无法自动重发，请人工核对")
+            self.receipt_due[room_id] = now + RECEIPT_INTERVAL
+        elif state == "invalid":
+            try:
+                with self.store.group_write():
+                    rec2 = self.inbox.job(identity, room_id, job_id)
+                    rec2.update(state="settled", receipt="invalid", noretry=True, payload=None, at=now)
+                    self.inbox.put_job_unlocked(identity, room_id, job_id, rec2)
+            except Problem:
+                pass
+            if b is not None and not b.get("stop"):
+                if (b.get("job") or {}).get("jobId") == job_id or (
+                    b.get("result") or {}
+                ).get("jobId") == job_id:
+                    self._close_job(b, job_id)
+                b["halted"] = True
+                self._save()
+            if todo_id:
+                self._clear_todo_private(identity, room_id, todo_id)
+                self._clear_auto_once(room=room_id, todo=todo_id)
+            self._inbox_note_room(room_id, "原回执已失效，请核对公开记录")
+
+    def _close_job(self, b, job_id):
+        b["done"] = job_id
+        if isinstance(b.get("retiring"), dict) and (b.get("result") or {}).get("status") == "failed":
+            b["retiring"].pop("until", None)
+        for key in ("job", "phase", "result", "attempted", "deadline"):
+            b.pop(key, None)
+
+    def _send_decide(self, item):
+        identity, room_id, request_id, todo_id = (
+            item.get("identity"),
+            item.get("roomId"),
+            item.get("requestId"),
+            item.get("todoId"),
+        )
+        if not (identity and room_id and request_id and todo_id):
+            return
+        led = self.inbox.ledger(identity, room_id, request_id)
+        if led is None or led.get("state") not in ("sending", "unknown"):
+            return
+        try:
+            rec = self.inbox.room(identity, room_id)
+        except Problem:
+            return
+        if not (rec.get("enabled") and rec.get("available") and rec.get("state") == "active"):
+            # Disabled, unavailable or paused rooms never emit a decision; the sealed ledger
+            # stays pending and is reconciled after the room is usable again.
+            return
+        payload = led.get("payload") or {}
+        try:
+            fields = decide_fields(
+                room_id, todo_id, request_id, led["expectedRevision"], led["action"], payload
+            )
+        except Problem:
+            self._settle_ledger(identity, room_id, request_id, code="rejected")
+            return
+        ctx = {
+            "kind": "decide",
+            "roomId": room_id,
+            "requestId": request_id,
+            "todoId": todo_id,
+            "identity": list(identity),
+            "quiet": False,
+        }
+        self._submit("room_decide", fields, ctx)
+
+    # -- todo commands ---------------------------------------------------------
+
+    def _todo_enable(self, args):
+        g = self.g
+        b = self._todo_binding(args)
+        check(not b.get("stop"), "本机已停止，请先解绑")
+        check(not b.get("halted"), "该绑定已停用，请解绑后重新绑定")
+        identity = self._todo_identity(b)
+        room_id = b["roomId"]
+        on = args.get("on")
+        check(type(on) is bool, "无效的待办开关")
+        self._todo_purge(identity)
+        rec = self.inbox.room(identity, room_id)
+        if on:
+            check(g.protocol == "v2" and not g.stopped(), "请先连接星环茶室")
+            check(self.now() * 1000 < b.get("expiresAtMs", 0), "房间已到期，请刷新绑定")
+            if rec.get("enabled") and rec.get("available"):
+                self._inbox_note_room(room_id, "本房待办已开启", b=b)
+                return
+            with self.store.group_write():
+                self.inbox.put_room_unlocked(
+                    identity,
+                    room_id,
+                    enabled=True,
+                    available=True,
+                    label=b.get("label", ""),
+                    expiresAtMs=b.get("expiresAtMs", 0),
+                    revision=max(rec.get("revision") or 0, b.get("revision", 0)),
+                )
+            self.inbox_due[room_id] = 0
+            self.receipt_due[room_id] = 0
+            self.decide_due[room_id] = 0
+            self._queue_inbox(room_id)
+            self._inbox_note_room(room_id, "已开启本房待办，正在读取本人待办", b=b)
+            return
+        # Rollback semantics: stop polling and private drafts, keep submitted ledger keys.
+        with self.store.group_write():
+            if self.store.group_state("inbox_room", [*identity, room_id]) is not None:
+                self.inbox.put_room_unlocked(identity, room_id, enabled=False)
+        self.queue = [
+            q
+            for q in self.queue
+            if not (
+                q.get("kind") in ("inbox", "decide", "receipt") and q.get("roomId") == room_id
+            )
+        ]
+        self.inbox.clear_room(identity, room_id, disable=False)
+        self._clear_auto_once(room=room_id)
+        self.inbox_due.pop(room_id, None)
+        self._note(
+            b["key"],
+            message="已关闭本房待办：已清除本机私有草稿，保留已提交编号用于核对回执",
+            notice="",
+        )
+
+    def _todo_select(self, args):
+        b = self._todo_binding(args)
+        identity = self._todo_identity(b)
+        todo_id = args.get("todoId")
+        todo = self.inbox.todo(identity, b["roomId"], todo_id) if todo_id else None
+        check(todo is not None, "待办已变化，请刷新")
+        self.todo_sel[b["roomId"]] = todo_id
+
+    def _todo_save(self, args):
+        b = self._todo_binding(args)
+        identity = self._todo_identity(b)
+        room_id = b["roomId"]
+        self._todo_purge(identity)
+        todo_id = args.get("todoId")
+        todo = self.inbox.todo(identity, room_id, todo_id) if todo_id else None
+        check(todo is not None, "待办已不存在，请刷新")
+        check("reply" in todo["actions"], "当前状态不可回复")
+        rec = self.inbox.room(identity, room_id)
+        check(rec.get("enabled"), "本房待办未开启")
+        now = self.now()
+        check(
+            now * 1000 < todo["expiresAtMs"]
+            and (not rec.get("expiresAtMs") or now * 1000 < rec["expiresAtMs"]),
+            "待办已过期",
+        )
+        text = reply_text(args.get("text", ""))
+        token = b.get("runTid") or b.get("tid")
+        if token:
+            check(token.lower() not in text.lower(), "草稿包含会话编号，请移除后再保存")
+        local = self.inbox.local(identity, room_id, todo_id)
+        seqs = sorted(e["seq"] for e in (local.get("material") or []))
+        draft = {
+            "text": text,
+            "origin": "manual",
+            "baseRevision": todo["revision"],
+            "seqs": seqs,
+            "edited": True,
+            "stale": False,
+            "missing": [],
+            "stagedAt": int(now),
+            "stagedUntilMs": staged_until(todo, rec, self._device_until_ms()),
+        }
+        with self.store.group_write():
+            self.inbox.put_local_unlocked(identity, room_id, todo_id, {"draft": draft})
+        self.todo_sel[room_id] = todo_id
+        self._inbox_note_room(room_id, "草稿已保存（仅本机，确认后才公开）", b=b)
+
+    def _todo_auto(self, args):
+        b = self._todo_binding(args)
+        identity = self._todo_identity(b)
+        room_id = b["roomId"]
+        todo_id = args.get("todoId")
+        todo = self.inbox.todo(identity, room_id, todo_id) if todo_id else None
+        check(todo is not None, "待办已不存在，请刷新")
+        on = args.get("on")
+        check(type(on) is bool, "无效的自动代答设置")
+        if on:
+            check(args.get("confirm") is True, "开启仅一次自动需再次确认")
+            check("useAgent" in todo["actions"], "当前状态不可交由本机 Agent 代答")
+            self._todo_purge(identity)
+            self.auto_once = (room_id, todo_id)
+            self._note(
+                b["key"],
+                message="已开启仅一次自动：本条待办下一次本机 Agent 草稿将自动公开发送一次，手动草稿永不自动发送",
+                notice="",
+            )
+            return
+        self._clear_auto_once(room=room_id, todo=todo_id)
+        self._inbox_note_room(room_id, "已关闭仅一次自动", b=b)
+
+    def _todo_decide(self, args):
+        g = self.g
+        b = self._todo_binding(args)
+        identity = self._todo_identity(b)
+        room_id = b["roomId"]
+        self._todo_purge(identity)
+        todo_id = args.get("todoId")
+        action = args.get("action")
+        rev = args.get("rev")
+        check(action in DECIDE_ACTIONS, "无效的待办操作")
+        check(type(rev) is int and rev >= 1, "版本无效")
+        check(not g.stopped(), "本机已停止")
+        check(not b.get("stop"), "本机已停止，请先解绑")
+        check(not b.get("halted"), "该绑定已停用，请解绑后重新绑定")
+        todo = self.inbox.todo(identity, room_id, todo_id) if todo_id else None
+        check(todo is not None, "待办已不存在，请刷新")
+        check(todo["ownerUid"] == identity[1], "请核对本人待办")
+        check(action in todo["actions"], "当前状态不允许该操作")
+        rec = self.inbox.room(identity, room_id)
+        now = self.now()
+        check(rec.get("enabled") and rec.get("available"), "本房待办未开启或服务端不可用")
+        check(rec.get("state") == "active", "房间已暂停或已结束，暂停期间不提交")
+        check(b.get("availability") == "online", gate_message(b.get("availability")))
+        check(not b.get("gated"), "设备状态待核对，请刷新后再试")
+        device_cut = self._device_until_ms()
+        check(now * 1000 < todo["expiresAtMs"], "待办已过期")
+        check(not rec.get("expiresAtMs") or now * 1000 < rec["expiresAtMs"], "房间已到期")
+        check(not device_cut or now * 1000 < device_cut, "设备授权已过期，请重新连接")
+        pending = [
+            rid
+            for rid, l in self.inbox.ledgers_for(identity, room_id, todo_id)
+            if l.get("state") in ("sending", "unknown")
+        ]
+        check(not pending, "上次提交结果待核对，请先点击「核对原提交」")
+        local = self.inbox.local(identity, room_id, todo_id)
+        draft = local.get("draft")
+        check(todo["revision"] == rev, "要求已变化，请核对后重新确认")
+        if draft and isinstance(draft.get("stagedUntilMs"), int) and draft["stagedUntilMs"] > 0:
+            check(now * 1000 < draft["stagedUntilMs"], "暂存已过期，请重新生成")
+        text = args.get("text")
+        agent_id = args.get("agentId")
+        if action == "reply":
+            if text is None and isinstance(draft, dict):
+                text = draft.get("text")
+            check(text is not None, "请先填写草稿")
+            if isinstance(draft, dict):
+                check(
+                    not draft.get("stale") and draft.get("baseRevision") == todo["revision"],
+                    "要求已变化，请核对后重新确认",
+                )
+            normalized = reply_text(text)
+            token = b.get("runTid") or b.get("tid")
+            if token:
+                check(token.lower() not in normalized.lower(), "回复包含会话编号，请移除")
+            payload = action_payload("reply", text=normalized)
+        elif action == "useAgent":
+            check(text is None, "代答请求无效")
+            eligible = self._eligible_agents(b, todo)
+            check(len(eligible) >= 1, "本人本房没有在线的本机 Agent 可代答")
+            if len(eligible) > 1:
+                check(
+                    isinstance(agent_id, str) and agent_id in eligible,
+                    "本人本房有多个可用 Agent，请先在绑定列表选择本机 Agent",
+                )
+                wire_agent = agent_id
+            else:
+                check(agent_id is None or agent_id == eligible[0], "请选择合格的本机 Agent")
+                wire_agent = None
+            payload = action_payload("useAgent", agent_id=wire_agent)
+        else:
+            check(text is None and agent_id is None, "待办操作无效")
+            payload = {}
+        request_id = new_request_id()
+        fields = decide_fields(room_id, todo_id, request_id, rev, action, payload)
+        digest = decision_digest(fields)
+        with self.store.group_write():
+            for rid, l in self.inbox.ledgers_for(identity, room_id, todo_id):
+                check(l.get("state") == "settled", "上次提交结果待核对，请先点击「核对原提交」")
+            ledger = {
+                "todoId": todo_id,
+                # Kept sealed with the ledger: reconciliation must still cross-check the
+                # topic after a poll has already dropped the finished todo's snapshot.
+                "topicId": todo["topicId"],
+                "action": action,
+                "agentId": b.get("agentId"),
+                "digest": digest,
+                "expectedRevision": rev,
+                "state": "sending",
+                "payload": payload,
+                "at": now,
+            }
+            self.inbox.put_ledger_unlocked(identity, room_id, request_id, ledger)
+            self.inbox.put_local_unlocked(
+                identity,
+                room_id,
+                todo_id,
+                {
+                    "publish": {
+                        "action": action,
+                        "requestId": request_id,
+                        "invitationRevision": rev,
+                        "state": "sending",
+                        "at": now,
+                    }
+                },
+            )
+        self.todo_sel[room_id] = todo_id
+        self._queue_decide(identity, room_id, request_id)
+        self._note(
+            b["key"],
+            message={
+                "reply": "正在提交手写代答",
+                "useAgent": "正在交由本机 Agent 代答",
+                "later": "正在暂缓",
+                "decline": "正在拒发",
+                "withdraw": "正在撤回",
+            }[action],
+            notice="",
+        )
+
+    def _todo_reconcile(self, args):
+        g = self.g
+        b = self._todo_binding(args)
+        identity = self._todo_identity(b)
+        room_id = b["roomId"]
+        self._todo_purge(identity)
+        check(not g.stopped(), "本机已停止")
+        check(not b.get("stop"), "本机已停止，请先解绑")
+        check(not b.get("halted"), "该绑定已停用，请解绑后重新绑定")
+        todo_id = args.get("todoId")
+        pending = [
+            rid
+            for rid, l in self.inbox.ledgers(identity, room_id)
+            if l.get("state") in ("sending", "unknown") and (todo_id is None or l.get("todoId") == todo_id)
+        ]
+        check(pending, "没有待核对的提交")
+        rec = self.inbox.room(identity, room_id)
+        check(rec.get("enabled") and rec.get("available"), "本房待办未开启或服务端不可用")
+        check(rec.get("state") == "active", "房间已暂停或已结束，暂停期间不重放")
+        check(b.get("availability") == "online", gate_message(b.get("availability")))
+        request_id = pending[-1]
+        self._queue_decide(identity, room_id, request_id)
+        self._inbox_note_room(room_id, "正在用原提交编号核对结果（不会换号补发）", b=b)
+
     # -- presentation ---------------------------------------------------------
 
     def _summary(self, key, b):
@@ -2725,6 +4334,7 @@ class AgentsClient:
             "collab": bool(b.get("collab")),
             "availability": b.get("availability") if b.get("collab") else None,
             "topicIds": list(b.get("topicIds") or []),
+            "inbox": self._inbox_summary(b),
             "displayName": b.get("displayName") or "",
         }
 
@@ -2738,6 +4348,142 @@ class AgentsClient:
             self.collab.add(room_id)
             return True
         return False
+
+    def _inbox_summary(self, b):
+        """Small per-room hint for the binding list; never carries private draft text."""
+        view = self._inbox_view(b) if b.get("collab") else {"enabled": False, "available": True, "state": "unknown", "todos": []}
+        return {
+            "enabled": bool(view.get("enabled")),
+            "available": bool(view.get("available", True)),
+            "state": view.get("state", "unknown"),
+            "count": len(view.get("todos") or []),
+        }
+
+    def _inbox_view(self, b):
+        """Local-only todo view for the desktop page; never persisted, never sent."""
+        out = {
+            "enabled": False,
+            "available": True,
+            "state": "unknown",
+            "paused": False,
+            "selected": None,
+            "notice": "",
+            "todos": [],
+        }
+        ident, room_id = b.get("identity"), b.get("roomId")
+        if not (b.get("collab") and isinstance(ident, list) and len(ident) == 3 and room_id):
+            return out
+        try:
+            rec = self.inbox.room(ident, room_id)
+        except Problem:
+            return out
+        out.update(
+            enabled=bool(rec.get("enabled")),
+            available=bool(rec.get("available", True)),
+            state=rec.get("state", "unknown"),
+            paused=rec.get("state") == "paused",
+        )
+        if not out["enabled"]:
+            return out
+        notes = []
+        if out["paused"]:
+            notes.append("房间已暂停，暂停期间不提交，草稿保留在本机")
+        if room_id in self.inbox_ambiguous:
+            notes.append("多个待办未自动关联，请逐条确认")
+        out["notice"] = "；".join(notes)
+        try:
+            todos = self.inbox.todos(ident, room_id)
+            jobs = self.inbox.jobs(ident, room_id)
+        except Problem:
+            return out
+        ids = [t["todoId"] for t in todos]
+        sel = self.todo_sel.get(room_id)
+        if sel not in ids:
+            sel = ids[0] if ids else None
+        out["selected"] = sel
+        meta = dict(jobs)
+        rows = []
+        for todo in todos:
+            todo_id = todo["todoId"]
+            try:
+                local = self.inbox.local(ident, room_id, todo_id)
+            except Problem:
+                local = {}
+            draft = local.get("draft") if isinstance(local.get("draft"), dict) else None
+            gen = local.get("gen") if isinstance(local.get("gen"), dict) else {}
+            pub = local.get("publish") if isinstance(local.get("publish"), dict) else {}
+            question = local.get("question") if isinstance(local.get("question"), dict) else None
+            audience = local.get("audience") if isinstance(local.get("audience"), dict) else None
+            if not audience:
+                audience = {
+                    "roomId": room_id,
+                    "label": rec.get("label") or b.get("label", ""),
+                    "topicId": todo["topicId"],
+                    "visibility": "room_public",
+                }
+            receipt = None
+            job_id = gen.get("jobId") or (draft or {}).get("jobId")
+            for jid, jrec in meta.items():
+                if jrec.get("todoId") == todo_id and jrec.get("receipt"):
+                    receipt = jrec.get("receipt")
+                    job_id = job_id or jid
+            target = (
+                "agent"
+                if (
+                    pub.get("action") == "useAgent"
+                    or (draft and draft.get("origin") == "agent")
+                    or gen.get("jobId")
+                )
+                else "self"
+            )
+            alias = ""
+            if target == "agent":
+                eligible = self._eligible_agents(b, todo)
+                aid = eligible[0] if len(eligible) == 1 else None
+                if aid:
+                    alias = (self._binding_by_agent(room_id, aid) or {}).get("alias", "")
+            rows.append(
+                {
+                    "todoId": todo_id,
+                    "short": todo_id[:8],
+                    "topicShort": short_topic(todo["topicId"]),
+                    "state": todo["state"],
+                    "revision": todo["revision"],
+                    "expiresAtMs": todo["expiresAtMs"],
+                    "publicSeq": todo.get("publicSeq"),
+                    "actions": list(todo["actions"]),
+                    "phase": pub.get("state") or gen.get("phase") or "",
+                    "draft": (
+                        {
+                            "text": draft.get("text", ""),
+                            "origin": draft.get("origin", "manual"),
+                            "jobId": draft.get("jobId"),
+                            "edited": bool(draft.get("edited")),
+                            "stale": bool(draft.get("stale")),
+                            "missing": list(draft.get("missing") or []),
+                            "baseRevision": draft.get("baseRevision", 0),
+                            "seqs": list(draft.get("seqs") or []),
+                            "stagedAt": draft.get("stagedAt", 0),
+                            "stagedUntilMs": draft.get("stagedUntilMs", 0),
+                        }
+                        if draft
+                        else None
+                    ),
+                    "stale": bool(draft and draft.get("stale")),
+                    "missing": list((draft or {}).get("missing") or []),
+                    "question": question.get("text") if question else None,
+                    "questionSeq": question.get("seq") if question else None,
+                    "target": target,
+                    "targetAlias": alias,
+                    "audience": deepcopy(audience),
+                    "stagedUntilMs": (draft or {}).get("stagedUntilMs", 0),
+                    "autoOnce": self.auto_once == (room_id, todo_id),
+                    "receipt": receipt,
+                    "jobId": job_id,
+                }
+            )
+        out["todos"] = rows
+        return out
 
     def _topic_view(self, b):
         collab = bool(b.get("collab"))
@@ -2798,6 +4544,7 @@ class AgentsClient:
                 "title": session_title,
             },
             "watch": self._watch_view(b),
+            "inbox": self._inbox_view(b),
         }
 
     def _watch_view(self, b):

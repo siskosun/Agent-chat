@@ -312,6 +312,7 @@ class GroupTurn:
                 "tag": tag,
                 "prompt": prompt,
                 "prompt_version": version,
+                "seqs": sorted(e["seq"] for e in job["events"]),
                 "state": Status.WAITING.value,
                 "since": self.now(),
             }

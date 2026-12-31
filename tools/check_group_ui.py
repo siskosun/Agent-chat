@@ -1005,9 +1005,173 @@ def verify_topic(home):
         assert not service.worker.is_alive()
 
 
+def verify_inbox(home):
+    """B05: private todo box is hidden until enabled, saves a local draft and confirms a reply."""
+    api = AgentsAPI()
+    api.collab = True
+    api.inbox = True
+    vault = Vault(home)
+    vault.device(api.config("test"))
+    vault.close()
+    client = TopicFake()
+    service = Service(home, client, api)
+    win = Main(service, False)
+    inbox_widgets = [
+        "inboxcombo",
+        "inboxinfo",
+        "inboxedit",
+        "inboxsave",
+        "inboxagent",
+        "inboxsend",
+        "inboxlater",
+        "inboxdecline",
+        "inboxwithdraw",
+        "inboxcheck",
+        "inboxauto",
+    ]
+    try:
+        win.show()
+        wait(lambda: win.tea.groupbtn.isVisible())
+        win.tea.groupbtn.click()
+        page = win.tea.group
+        page.resize(565, 760)
+        page.refresh.click()
+        wait(
+            lambda: (service.last_group or {}).get("protocol") == "v2"
+            and page.v2rooms.count() == 1
+            and not page.state.get("busy")
+        )
+        # Not bound yet: every todo control, including the enable toggle, is hidden.
+        assert not page.inboxtoggle.isVisible() and not page.inboxbox.isVisible()
+        for name in inbox_widgets:
+            assert not getattr(page, name).isVisible(), name
+        # Probe collabV1 and bind topic A on the first dedicated thread.
+        page.topicswitch.click()
+        wait(lambda: page.topicbox.isVisible() and "支持话题绑定" in page.topicstate.text())
+        page.topicinput.setText(TOPIC_A)
+        page.v2alias.setCurrentText("A")
+        page.v2role.setText("设计")
+        page.v2consent.setChecked(True)
+        outcome = click_message("确认单独绑定", expect="确认单独绑定")
+        page.v2bind.click()
+        wait(
+            lambda: page.agents.count() == 1
+            and (service.last_group or {}).get("collab") is True
+            and not page.state.get("busy")
+            and not page.state.get("pending")
+        )
+        assert outcome == [True]
+        agent = next(iter(api.agents))
+        # Bound + collab but inbox off: only the enable toggle shows; zero room_inbox traffic.
+        wait(lambda: page.inboxtoggle.isVisible() and page.inboxtoggle.isEnabled())
+        assert page.inboxtoggle.text() == "开启本房待办"
+        assert not page.inboxbox.isVisible()
+        for name in inbox_widgets:
+            assert not getattr(page, name).isVisible(), name
+        assert api.ops("room_inbox") == []
+
+        todo = api.add_todo(TOPIC_A)
+        page.inboxtoggle.click()
+        wait(
+            lambda: page.inboxbox.isVisible()
+            and page.inboxcombo.count() == 1
+            and "待办 1/1" in page.inboxcombo.currentText()
+            and "状态：待回复" in page.inboxinfo.text()
+            and api.ops("room_inbox")
+        )
+        poll = api.ops("room_inbox")[-1]
+        assert poll == {
+            "op": "room_inbox",
+            "roomId": V2_ID,
+            "agentsV2": True,
+            "collabV1": True,
+        }
+        info = page.inboxinfo.text()
+        assert "原题未在本机缓存" in info and TOPIC_A[:8] in info
+        assert "目标：本人（12345678 · A）公开发言" in info
+        assert "可见人：本房间全部成员（公开发言）" in info and "飞书群（12345678）" in info
+        assert "版本 v1" in info and "期限" in info
+        assert page.inboxtoggle.text() == "关闭本房待办"
+        wait(lambda: page.inboxsend.isEnabled() is False and page.inboxlater.isEnabled())
+        assert page.inboxsave.isEnabled() and page.inboxedit.isEnabled()
+        assert not page.inboxedit.isReadOnly() and page.inboxedit.toPlainText() == ""
+        assert page.inboxagent.isEnabled()
+        # Type and save: the draft stays local until the explicit public-send click.
+        draft = "虚构手写答复：先做白纸样张"
+        page.inboxedit.setPlainText(draft)
+        assert page.inboxsend.isEnabled()
+        page.inboxsave.click()
+        wait(
+            lambda: (service.last_group.get("inbox") or {}).get("todos")
+            and service.last_group["inbox"]["todos"][0]["draft"]
+            and service.last_group["inbox"]["todos"][0]["draft"]["text"] == draft
+            and "草稿已保存" in page.status.text()
+        )
+        assert page.inboxcombo.currentText().startswith("待办 1/1")
+        assert draft not in "".join(str(c) for c in api.ops("room_inbox"))
+        assert draft not in "".join(str(c) for c in api.ops("room_decide"))
+        assert api.ops("room_decide") == []
+        assert "目标：本人" in page.inboxinfo.text() and "可见人" in page.inboxinfo.text()
+        # Confirm public send: strict room_decide body, then the todo leaves the list.
+        page.inboxsend.click()
+        wait(
+            lambda: api.ops("room_decide")
+            and "已公开发送" in page.status.text()
+            and not (page.state.get("inbox") or {}).get("todos")
+            and api.todos[todo["todoId"]]["state"] == "done"
+        )
+        call = api.ops("room_decide")[-1]
+        assert set(call) == {
+            "op",
+            "roomId",
+            "agentsV2",
+            "collabV1",
+            "inviteId",
+            "requestId",
+            "expectedRevision",
+            "action",
+            "text",
+        }
+        assert call["action"] == "reply" and call["text"] == draft
+        assert call["inviteId"] == todo["todoId"] and call["expectedRevision"] == 1
+        assert api.todos[todo["todoId"]]["state"] == "done"
+        assert len(api.ops("room_decide")) == 1
+        wait(lambda: "本房暂未读取到本人待办" in page.inboxinfo.text())
+
+        # Bounds: every visible todo control stays inside the page at 565x760 and 480x760.
+        widgets = [page.inboxtoggle] + [getattr(page, name) for name in inbox_widgets]
+        widgets += [page.status, page.unbind]
+        page.resize(565, 760)
+        app.processEvents()
+        assert page.width() == 565, page.width()
+        assert_inside(page, widgets)
+        tall = page.height()
+        page.resize(480, 760)
+        app.processEvents()
+        assert page.width() == 480, page.width()
+        assert_inside(page, widgets)
+        narrow = page.height()
+        print("PASS inbox bounds 565x760 / 480x760 inside page; page min height", tall, narrow)
+        page.resize(565, 760)
+        app.processEvents()
+        # Turning the box off hides all todo controls again and stops polling.
+        page.inboxtoggle.click()
+        wait(lambda: not page.inboxbox.isVisible() and page.inboxtoggle.text() == "开启本房待办")
+        for name in inbox_widgets:
+            assert not getattr(page, name).isVisible(), name
+        assert agent in api.agents
+        print("PASS inbox hidden by default, enable toggle, draft save, original/target/audience")
+        print("PASS inbox reply send, state done, 565/480x760 bounds, disable hides controls")
+    finally:
+        win.shutdown()
+        service.worker.join(8)
+        assert not service.worker.is_alive()
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         verify(Path(tmp))
         verify_offline(Path(tmp) / "offline")
         verify_v2(Path(tmp) / "v2")
         verify_topic(Path(tmp) / "topic")
+        verify_inbox(Path(tmp) / "inbox")
