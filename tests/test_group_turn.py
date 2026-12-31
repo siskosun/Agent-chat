@@ -537,3 +537,19 @@ def test_late_completion_only_releases_anchor(g):
     assert g.x.tick(g.a) == Status.DISCARDED
     assert g.x.tick(g.a, g.job) == Status.DISCARDED
     assert len(g.c.sent) == 1
+
+
+@pytest.mark.parametrize("status", ["failed", "interrupted"])
+def test_discarded_transient_failure_checks_only_the_end(g, status):
+    g.x.begin(g.a, g.job, g.anchor)
+    g.x.discard(g.job["roomId"], 1)
+    g.turns[0]["status"] = status
+    assert g.x.tick(g.a) == Status.DISCARDED
+    row = g.e.store.group_state("job", g.job["jobId"])
+    assert "end" not in row and row["state"] == Status.WAITING.value
+    reopen(g)
+    g.turns[0]["status"] = "completed"
+    assert g.x.tick(g.a) == Status.DISCARDED
+    row = g.e.store.group_state("job", g.job["jobId"])
+    assert row["end"] == g.turns[0]["id"] and "draft" not in row
+    assert len(g.c.sent) == 1

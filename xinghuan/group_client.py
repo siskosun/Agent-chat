@@ -6,8 +6,11 @@ from copy import copy, deepcopy
 from threading import Thread
 
 from .common import Offline, Problem, check, safe_text, valid_id
-from .group_turn import Draft, GroupTurn, Status
+from .core import WAIT_LIMIT
+from .group_turn import Draft, GroupTurn, Reason, Status
 from .tea import Disconnected
+
+CLAIM_LIMIT = 300  # M08 starts the lease on the first room_poll, not on begin.
 
 
 def reserved(store, tid, client=None):
@@ -88,6 +91,8 @@ class GroupClient:
     def authorize(self):
         d = self.tea.config
         if not self.tea.connected:
+            if self.binding:
+                self.turn.reasons.append(Reason.AUTH)
             self.reset()
             return False
         if not self.tea.info:
@@ -95,6 +100,7 @@ class GroupClient:
         identity = [d["site"], d["uid"], d["id"]]
         if self.identity != identity:
             if self.identity or self.binding and self.binding["identity"] != identity:
+                self.turn.reasons.append(Reason.AUTH)
                 self.reset()
             self.identity = identity
         return True
@@ -113,17 +119,79 @@ class GroupClient:
     def invalidate(self):
         b = self.binding
         if b.get("job"):
-            self.turn.discard(b["roomId"], b["job"]["revision"])
-        for key in ("job", "phase", "draft", "result", "attempted"):
+            job = b["job"]
+            # A failure submission or expired claim can be followed by a pause
+            # and resume between polls. Preserve one exact-end check, not more wait time.
+            if "retiring" in b and (
+                (b.get("attempted") and b["result"]["status"] == "failed")
+                or self.now() >= b.get("deadline", float("inf"))
+            ):
+                b["retiring"]["recheck"] = True
+            if b["phase"] in ("running", "preview") or (
+                b["phase"] == "sending" and self.store.group_state("job", job["jobId"])
+            ):
+                b.setdefault("retiring", {"jobId": job["jobId"], "revision": job["revision"]})
+            self.turn.discard(b["roomId"], job["revision"])
+        for key in ("job", "phase", "draft", "result", "attempted", "deadline"):
             b.pop(key, None)
         self.action = None
+
+    def reconcile(self):
+        """Only the invalidated intent on this binding can advance its anchor."""
+        b = self.binding
+        old = b["retiring"]
+        tid, rid, jid = b["tid"], b["roomId"], old["jobId"]
+        expected = {
+            "tid": tid,
+            "roomId": rid,
+            "slot": b["slot"],
+            "jobId": jid,
+            "revision": old["revision"],
+        }
+
+        def read_owner():
+            row = self.store.group_state("job", jid)
+            room = self.store.group_state("room", rid)
+            if (
+                row
+                and room
+                and self.store.group_state("thread", tid) == room.get("job") == jid
+                and room["discarded"] >= old["revision"]
+                and row["key"] == expected
+                and b["anchor"] in (row["anchor"], row.get("end"))
+                and "draft" not in row
+            ):
+                return row
+
+        recheck = old.pop("recheck", False)
+        prior = read_owner()
+        if prior and "end" not in prior and (recheck or self.now() < old["until"]):
+            result = self.turn.tick(tid)
+            if result != Status.DISCARDED:
+                self.turn.reasons.append(Reason.UNKNOWN)
+                return Status.PAUSED
+            prior = read_owner()
+        if not prior:
+            self.turn.reasons.append(Reason.ANCHOR)
+            return Status.PAUSED
+        if self.now() >= old["until"] and not (recheck and "end" in prior):
+            self.turn.reasons.append(Reason.TIMEOUT)
+            return Status.PAUSED
+        if "end" not in prior:
+            if prior["state"] != Status.WAITING.value:
+                return Status.PAUSED
+            self.turn.reasons.append(Reason.BUSY)
+            return Status.WAITING
+        b["anchor"] = prior["end"]
+        del b["retiring"]
+        return Status.DISCARDED
 
     def request(self, op, **fields):
         tea = copy(self.tea)
         tea.config = dict(self.tea.config)
         decision = self.action
         self.action = None
-        self.pending = (op, decision, self.submit(lambda: tea.call(op, **fields)))
+        self.pending = (op, decision, self.now(), self.submit(lambda: tea.call(op, **fields)))
 
     def command(self, op, **args):
         b = self.binding
@@ -200,7 +268,7 @@ class GroupClient:
             self.reset("房间已到期")
             return
         if self.pending:
-            op, decision, future = self.pending
+            op, decision, started, future = self.pending
             if not future.done():
                 return
             self.pending = None
@@ -208,9 +276,10 @@ class GroupClient:
                 return
             try:
                 data = future.result()
-                self.receive(op, data, decision)
+                self.receive(op, data, decision, started)
                 self.retry = 0
             except Disconnected:
+                self.turn.reasons.append(Reason.AUTH)
                 self.reset("设备授权已失效")
                 self.tea.save({})
             except (Offline, OSError):
@@ -227,7 +296,16 @@ class GroupClient:
         else:
             self.request("room_poll", roomId=b["roomId"])
 
-    def receive(self, op, data, decision):
+    def close_result(self):
+        b = self.binding
+        b["done"] = b["job"]["jobId"]
+        if "retiring" in b and b["result"]["status"] == "failed":
+            # M08 pauses atomically with failure. Resume still needs the exact old end.
+            b["retiring"].pop("until", None)
+        for key in ("job", "phase", "result", "attempted", "deadline"):
+            b.pop(key, None)
+
+    def receive(self, op, data, decision, started):
         b = self.binding
         self.message = ""
         if op == "room_list":
@@ -261,9 +339,7 @@ class GroupClient:
                 self.reset("已解绑，请刷新房间")
                 return
             if op == "room_result":
-                b["done"] = b["job"]["jobId"]
-                for key in ("job", "phase", "result", "attempted"):
-                    b.pop(key, None)
+                self.close_result()
                 self.message = "结果已入库，等待群内投递"
             b.pop("binding", None)
             self.save()
@@ -272,25 +348,7 @@ class GroupClient:
         self.due = 0 if self.action else self.now() + 3
         state, rev, job = data["state"], data["revision"], data["job"]
         check(type(rev) is int and rev >= b["revision"] and state in ("active", "paused"), "房间不可用")
-        if rev != b["revision"] or state == "paused":
-            self.invalidate()
-            b["revision"] = rev
-            self.save()
-            self.message = "已暂停" if state == "paused" else "版本变化，已取消旧任务"
-            return
-        if not b.get("job"):
-            owner = self.store.group_state("thread", b["tid"])
-            if owner:
-                prior = self.store.group_state("job", owner)
-                if "end" not in prior:
-                    self.turn.tick(b["tid"])
-                    prior = self.store.group_state("job", owner)
-                if "end" in prior and prior["anchor"] == b["anchor"] and prior["end"] != b["anchor"]:
-                    b["anchor"] = prior["end"]
-                    self.save()
-        if b.pop("binding", False):
-            self.save()
-        if job is not None:
+        if state == "active" and job is not None:
             check(
                 job["revision"] == rev
                 and job["roomId"] == b["roomId"]
@@ -302,6 +360,57 @@ class GroupClient:
                 ),
                 "任务不符",
             )
+        changed = rev != b["revision"]
+        # A lost failure receipt may be followed by a same-revision pause or
+        # its replacement claim. Discarding that revision would fence out the new job.
+        if (
+            not changed
+            and "retiring" in b
+            and b.get("attempted")
+            and b["result"]["status"] == "failed"
+            and (state == "paused" or job is not None and job["jobId"] != b["job"]["jobId"])
+        ):
+            self.close_result()
+        if changed or state == "paused":
+            self.invalidate()
+            b["revision"] = rev
+            if state == "paused" and "retiring" in b:
+                # A later, explicit room resume starts a separate claim.
+                b["retiring"].pop("until", None)
+                b["retiring"].pop("recheck", None)
+            self.save()
+            self.message = "已暂停" if state == "paused" else "版本变化，已取消旧任务"
+            if state == "paused" or not job:
+                return
+            decision = None
+        if not b.get("job") and "retiring" not in b:
+            owner = self.store.group_state("thread", b["tid"])
+            if owner:
+                prior = self.store.group_state("job", owner)
+                if "end" not in prior:
+                    self.turn.tick(b["tid"])
+                    prior = self.store.group_state("job", owner)
+                if "end" in prior and prior["anchor"] == b["anchor"] and prior["end"] != b["anchor"]:
+                    b["anchor"] = prior["end"]
+                    self.save()
+        if b.pop("binding", False):
+            self.save()
+        if job and "job" not in b and job["jobId"] != b.get("done"):
+            # Only the poll returning this claim can start its local deadline.
+            # A lost earlier response is bounded by the server's live-job checks.
+            b.update(job=job, phase="checking", deadline=started + CLAIM_LIMIT)
+            if "retiring" in b:
+                b["retiring"].setdefault("until", started + WAIT_LIMIT)
+            self.save()
+            if changed:
+                return
+        if b.get("job") and not b.get("attempted") and self.now() >= b.get("deadline", float("inf")):
+            self.turn.reasons.append(Reason.TIMEOUT)
+            b["done"] = b["job"]["jobId"]
+            self.invalidate()
+            self.save()
+            self.message = "领取已超时，等待服务器暂停"
+            return
         if b.get("result") and (job == b["job"] or job is None and b.get("attempted")):
             if not self.stopped():
                 if not b.get("attempted"):
@@ -317,8 +426,20 @@ class GroupClient:
         if not job or job["jobId"] == b.get("done"):
             self.message = "等待群内点名"
             return
-        if "job" not in b:
-            b.update(job=job, phase="confirm")
+        if b["phase"] == "checking":
+            if "retiring" in b:
+                status = self.reconcile()
+                if status == Status.WAITING:
+                    self.message = "等待核实上一轮结束位置"
+                    return
+                if status != Status.DISCARDED:
+                    return self.finish("failed")
+                # Poll again after the desktop read. A new revision or revocation
+                # may have arrived while the old snapshot was being verified.
+                self.save()
+                self.due = 0
+                return
+            b["phase"] = "confirm"
             self.save()
         phase = b["phase"]
         if decision and decision[1] == phase:
@@ -337,7 +458,11 @@ class GroupClient:
                 b["tid"],
                 job,
                 b["anchor"],
-                allow=lambda: not self.stopped() and self.now() * 1000 < b["expiresAtMs"],
+                allow=lambda: (
+                    not self.stopped()
+                    and self.now() * 1000 < b["expiresAtMs"]
+                    and self.now() < b.get("deadline", float("inf"))
+                ),
             )
         elif phase == "running":
             status = self.turn.tick(b["tid"], job)
@@ -361,6 +486,7 @@ class GroupClient:
                 check(b["tid"].lower() not in text.lower(), "包含会话编号")
                 result["text"] = text
             except Problem:
+                self.turn.reasons.append(Reason.SAFETY)
                 status = "blocked"
         b.update(result=dict(result, status=status), phase="sending")
         b.pop("draft", None)

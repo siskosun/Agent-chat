@@ -313,8 +313,8 @@ def suite(origin, call, path, stack, events):
         assert b.group.binding["phase"] == "running"
         changed = show("已点名 B", **events["change"])
         assert changed["room"]["revision"] > end["room"]["revision"]
-        b.poll()
-        assert "job" not in b.group.binding
+        b.poll(4)
+        assert b.group.binding["phase"] == "checking" and len(b.fake.sent) == 2
     finally:
         turn["status"] = "completed"
     b.answer("降低预算", "只讨论成本")
@@ -339,6 +339,27 @@ def suite(origin, call, path, stack, events):
         time.sleep(0.1)
         state = show(None)
     assert state["attempts"] == lost["attempts"] + 1 and state["answers"] == 5
+    step("A 生成中连续补充，核清后同槽重答再交给 B")
+    state = show("已点名 A", "讨论 1轮 展台布置")
+    turn = a.generate("废弃旧稿", "展台布置")
+    turn["status"] = "inProgress"
+    a.poll()
+    for change in ("减少展板", "只用纸灯"):
+        changed = show("已点名 A", "补充 " + change)
+        assert changed["room"]["revision"] > state["room"]["revision"]
+        a.poll(4)
+        b.poll(2)
+        state = show(None)
+        assert state["jobs"] == 1 and state["room"]["remaining"] == 2
+        assert state["room"]["state"] == "active" and state["answers"] == 5
+        assert len(a.fake.sent) == 4 and len(b.fake.sent) == 3
+    turn["status"] = "completed"
+    a.answer("纸灯围成半圆", "展台布置", "只用纸灯")
+    assert show("【A · Codex】\n纸灯围成半圆")["room"]["remaining"] == 1
+    b.answer("半圆留出入口", "纸灯围成半圆", "只用纸灯")
+    end = show("【B · Codex】\n半圆留出入口")
+    assert end["jobs"] == end["room"]["remaining"] == 0
+    assert end["answers"] == 7
     step("结束")
     show("已点名 B", "B 终止")
     assert show("已结束", "结束")["room"] is None
@@ -365,12 +386,13 @@ def suite(origin, call, path, stack, events):
     assert state["room"]["reopen_required"]
     assert state["jobs"] == state["incoming"] == state["outgoing"] == 0
     assert state["attempts"] == len(expected) + 1
-    assert a.results == ["选牛皮纸", "纸盒", "包邮"] and b.results == ["试折", "降低预算"]
-    assert len(a.fake.sent) == len(b.fake.sent) == 3
+    assert a.results == ["选牛皮纸", "纸盒", "包邮", "纸灯围成半圆"]
+    assert b.results == ["试折", "降低预算", "半圆留出入口"]
+    assert len(a.fake.sent) == 5 and len(b.fake.sent) == 4
     for device in (a, b):
         assert "私密哨兵" not in str((device.api.writes, device.fake.sent))
         assert "废弃旧稿" not in str(device.api.writes)
-    assert state["answers"] == 5 and len(expected) == 24
+    assert state["answers"] == 7 and len(expected) == 29
     assert time.monotonic() <= deadline, "步骤超时"
     return len(expected)
 
@@ -409,4 +431,4 @@ if __name__ == "__main__":
     events = json.loads((HERE / "group_events.json").read_text("utf8"))
     with sandbox() as (origin, call, path), ExitStack() as stack:
         total = suite(origin, call, path, stack, events)
-    print(f"通过：群消息 {total} 条，确认回答 5 条，剩余任务 0")
+    print(f"通过：群消息 {total} 条，确认回答 7 条，剩余任务 0")
