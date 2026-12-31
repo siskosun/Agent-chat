@@ -6,6 +6,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import time
 from urllib.parse import urlsplit
 
@@ -16,6 +17,9 @@ from .common import Offline, Problem, check, pack, safe_text, validation
 from .mail import KEY_RX, ROOM_RX, b64, raw
 
 SITE = "https://haloagent.dynv6.net"
+# Business refusal codes carried in the JSON `error` field of a 400/403/409/422 answer.
+# Only a short lowercase token is accepted; the fixed Chinese text is never changed.
+BUSINESS_CODE_RX = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
 class Disconnected(Problem):
@@ -24,6 +28,26 @@ class Disconnected(Problem):
 
 class Gone(Problem):
     pass
+
+
+class Refused(Problem):
+    """A definite business refusal. `.code` carries the server token, or "" when unknown."""
+
+    def __init__(self, message, code=""):
+        super().__init__(message)
+        self.code = code
+
+
+def business_code(data):
+    try:
+        value = json.loads(data)
+    except (ValueError, RecursionError):
+        return ""
+    if isinstance(value, dict):
+        error = value.get("error")
+        if type(error) is str and BUSINESS_CODE_RX.fullmatch(error):
+            return error
+    return ""
 
 
 class API:
@@ -70,14 +94,25 @@ class API:
                 raise Offline(
                     "茶室暂时限流，稍后自动继续" if res.status == 429 else "茶室暂不可用，将自动重连"
                 )
-            check(
-                res.status == 200,
-                {
-                    403: "茶室拒绝了本次操作，请核对人员及设备权限",
-                    409: "邀请已处理或状态有变化，请刷新",
-                    422: "请核对本机时间和邀请有效期",
-                }.get(res.status, "茶室请求被拒绝"),
-            )
+            if res.status != 200:
+                code = business_code(data)
+                if code:
+                    raise Refused(
+                        {
+                            403: "茶室拒绝了本次操作，请核对人员及设备权限",
+                            409: "邀请已处理或状态有变化，请刷新",
+                            422: "请核对本机时间和邀请有效期",
+                        }.get(res.status, "茶室请求被拒绝"),
+                        code,
+                    )
+                check(
+                    False,
+                    {
+                        403: "茶室拒绝了本次操作，请核对人员及设备权限",
+                        409: "邀请已处理或状态有变化，请刷新",
+                        422: "请核对本机时间和邀请有效期",
+                    }.get(res.status, "茶室请求被拒绝"),
+                )
             value = json.loads(data)
             check(type(value) is dict, "茶室返回格式错误")
             return value

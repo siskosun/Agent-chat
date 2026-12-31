@@ -1,0 +1,2834 @@
+{
+ "about": "Synthetic C03 device-side room report fixtures (owner view, submit, receipt, decide). Fictitious UUIDs and text only; mirrors halo docs/room-reports.md and tests/fixtures/room-report-delivery.json shapes.",
+ "ids": {
+  "roomId": "12345678-1234-4123-a123-123456789abc",
+  "reportId": "37345678-1234-4123-a123-0000000000a1",
+  "authoredReportId": "37345678-1234-4123-a123-0000000000a2",
+  "topicId": "12345678-1234-4123-a123-123456789ab1",
+  "agentId": "42345678-1234-4123-a123-0000000000a1",
+  "planId": "52345678-1234-4123-a123-0000000000a1",
+  "sourceEventId": "sFixtureSubmit000000000000000001",
+  "requestId": "d0000000000000000000000000000001",
+  "uid": "fixture-owner"
+ },
+ "get": {
+  "request": {
+   "op": "room_report_get",
+   "roomId": "12345678-1234-4123-a123-123456789abc",
+   "agentsV2": true,
+   "collabV1": true
+  },
+  "response": {
+   "reports": [
+    {
+     "reportId": "37345678-1234-4123-a123-0000000000a1",
+     "topicId": "12345678-1234-4123-a123-123456789ab1",
+     "agentId": "42345678-1234-4123-a123-0000000000a1",
+     "audience": "group",
+     "mode": "review",
+     "trigger": "on_result",
+     "expiresAtMs": 4000000000000,
+     "effectiveExpiresAtMs": 4000000000000,
+     "policyVersion": 2,
+     "state": "active",
+     "consent": true,
+     "createdAtMs": 1900000000000,
+     "updatedAtMs": 1900000000000,
+     "publication": {
+      "effectiveAudience": "group",
+      "outbound": "review"
+     },
+     "authors": [
+      {
+       "uid": "fixture-owner",
+       "maxAudience": "group",
+       "state": "active",
+       "consent": true,
+       "self": true
+      }
+     ],
+     "pending": {
+      "planId": "52345678-1234-4123-a123-0000000000a1",
+      "kind": "widen_auto",
+      "expiresAtMs": 1900000600000,
+      "plan": {
+       "target": {
+        "mode": "live",
+        "audience": "group",
+        "trigger": "on_progress",
+        "expiresAtMs": 4000000000000,
+        "taskDeadlineAtMs": null
+       },
+       "author": {
+        "uid": "fixture-owner",
+        "maxAudience": "group"
+       },
+       "checklist": {
+        "task": true,
+        "group": true,
+        "trigger": true,
+        "expiry": true,
+        "authors": true,
+        "policy": true
+       }
+      }
+     }
+    }
+   ],
+   "authored": [
+    {
+     "reportId": "37345678-1234-4123-a123-0000000000a2",
+     "topicId": "12345678-1234-4123-a123-123456789ab1",
+     "ownerUid": "fixture-other",
+     "audience": "room",
+     "mode": "live",
+     "trigger": "on_progress",
+     "state": "active",
+     "policyVersion": 1,
+     "publication": {
+      "effectiveAudience": "room",
+      "outbound": "allowed"
+     },
+     "author": {
+      "maxAudience": "room",
+      "state": "active",
+      "consent": true
+     }
+    }
+   ]
+  },
+  "invalid": [
+   {
+    "reports": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "review",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "group",
+       "outbound": "review"
+      },
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true,
+        "self": true
+       }
+      ],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      }
+     }
+    ],
+    "authored": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a2",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "ownerUid": "fixture-other",
+      "audience": "room",
+      "mode": "live",
+      "trigger": "on_progress",
+      "state": "active",
+      "policyVersion": 1,
+      "publication": {
+       "effectiveAudience": "room",
+       "outbound": "allowed"
+      },
+      "author": {
+       "maxAudience": "room",
+       "state": "active",
+       "consent": true
+      }
+     }
+    ],
+    "extra": 1
+   },
+   {
+    "reports": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "review",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "group",
+       "outbound": "review"
+      },
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true,
+        "self": true
+       }
+      ],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "reports": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "review",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "group",
+       "outbound": "review"
+      },
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true,
+        "self": true
+       }
+      ],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      },
+      "unknown": "x"
+     }
+    ],
+    "authored": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a2",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "ownerUid": "fixture-other",
+      "audience": "room",
+      "mode": "live",
+      "trigger": "on_progress",
+      "state": "active",
+      "policyVersion": 1,
+      "publication": {
+       "effectiveAudience": "room",
+       "outbound": "allowed"
+      },
+      "author": {
+       "maxAudience": "room",
+       "state": "active",
+       "consent": true
+      }
+     }
+    ]
+   },
+   {
+    "reports": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "review",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true,
+        "self": true
+       }
+      ],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      }
+     }
+    ],
+    "authored": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a2",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "ownerUid": "fixture-other",
+      "audience": "room",
+      "mode": "live",
+      "trigger": "on_progress",
+      "state": "active",
+      "policyVersion": 1,
+      "publication": {
+       "effectiveAudience": "room",
+       "outbound": "allowed"
+      },
+      "author": {
+       "maxAudience": "room",
+       "state": "active",
+       "consent": true
+      }
+     }
+    ]
+   },
+   {
+    "reports": [
+     {
+      "reportId": "not-a-uuid",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "review",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "group",
+       "outbound": "review"
+      },
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true,
+        "self": true
+       }
+      ],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      }
+     }
+    ],
+    "authored": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a2",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "ownerUid": "fixture-other",
+      "audience": "room",
+      "mode": "live",
+      "trigger": "on_progress",
+      "state": "active",
+      "policyVersion": 1,
+      "publication": {
+       "effectiveAudience": "room",
+       "outbound": "allowed"
+      },
+      "author": {
+       "maxAudience": "room",
+       "state": "active",
+       "consent": true
+      }
+     }
+    ]
+   },
+   {
+    "reports": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "push",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "group",
+       "outbound": "review"
+      },
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true,
+        "self": true
+       }
+      ],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      }
+     }
+    ],
+    "authored": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a2",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "ownerUid": "fixture-other",
+      "audience": "room",
+      "mode": "live",
+      "trigger": "on_progress",
+      "state": "active",
+      "policyVersion": 1,
+      "publication": {
+       "effectiveAudience": "room",
+       "outbound": "allowed"
+      },
+      "author": {
+       "maxAudience": "room",
+       "state": "active",
+       "consent": true
+      }
+     }
+    ]
+   },
+   {
+    "reports": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "review",
+      "trigger": "always",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "group",
+       "outbound": "review"
+      },
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true,
+        "self": true
+       }
+      ],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      }
+     }
+    ],
+    "authored": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a2",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "ownerUid": "fixture-other",
+      "audience": "room",
+      "mode": "live",
+      "trigger": "on_progress",
+      "state": "active",
+      "policyVersion": 1,
+      "publication": {
+       "effectiveAudience": "room",
+       "outbound": "allowed"
+      },
+      "author": {
+       "maxAudience": "room",
+       "state": "active",
+       "consent": true
+      }
+     }
+    ]
+   },
+   {
+    "reports": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "world",
+      "mode": "review",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "group",
+       "outbound": "review"
+      },
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true,
+        "self": true
+       }
+      ],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      }
+     }
+    ],
+    "authored": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a2",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "ownerUid": "fixture-other",
+      "audience": "room",
+      "mode": "live",
+      "trigger": "on_progress",
+      "state": "active",
+      "policyVersion": 1,
+      "publication": {
+       "effectiveAudience": "room",
+       "outbound": "allowed"
+      },
+      "author": {
+       "maxAudience": "room",
+       "state": "active",
+       "consent": true
+      }
+     }
+    ]
+   },
+   {
+    "reports": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "review",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "paused",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "group",
+       "outbound": "review"
+      },
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true,
+        "self": true
+       }
+      ],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      }
+     }
+    ],
+    "authored": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a2",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "ownerUid": "fixture-other",
+      "audience": "room",
+      "mode": "live",
+      "trigger": "on_progress",
+      "state": "active",
+      "policyVersion": 1,
+      "publication": {
+       "effectiveAudience": "room",
+       "outbound": "allowed"
+      },
+      "author": {
+       "maxAudience": "room",
+       "state": "active",
+       "consent": true
+      }
+     }
+    ]
+   },
+   {
+    "reports": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "review",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 0,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "group",
+       "outbound": "review"
+      },
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true,
+        "self": true
+       }
+      ],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      }
+     }
+    ],
+    "authored": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a2",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "ownerUid": "fixture-other",
+      "audience": "room",
+      "mode": "live",
+      "trigger": "on_progress",
+      "state": "active",
+      "policyVersion": 1,
+      "publication": {
+       "effectiveAudience": "room",
+       "outbound": "allowed"
+      },
+      "author": {
+       "maxAudience": "room",
+       "state": "active",
+       "consent": true
+      }
+     }
+    ]
+   },
+   {
+    "reports": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "review",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "group",
+       "outbound": "sending"
+      },
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true,
+        "self": true
+       }
+      ],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      }
+     }
+    ],
+    "authored": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a2",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "ownerUid": "fixture-other",
+      "audience": "room",
+      "mode": "live",
+      "trigger": "on_progress",
+      "state": "active",
+      "policyVersion": 1,
+      "publication": {
+       "effectiveAudience": "room",
+       "outbound": "allowed"
+      },
+      "author": {
+       "maxAudience": "room",
+       "state": "active",
+       "consent": true
+      }
+     }
+    ]
+   },
+   {
+    "reports": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "review",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "all",
+       "outbound": "review"
+      },
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true,
+        "self": true
+       }
+      ],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      }
+     }
+    ],
+    "authored": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a2",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "ownerUid": "fixture-other",
+      "audience": "room",
+      "mode": "live",
+      "trigger": "on_progress",
+      "state": "active",
+      "policyVersion": 1,
+      "publication": {
+       "effectiveAudience": "room",
+       "outbound": "allowed"
+      },
+      "author": {
+       "maxAudience": "room",
+       "state": "active",
+       "consent": true
+      }
+     }
+    ]
+   },
+   {
+    "reports": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "review",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "group",
+       "outbound": "review"
+      },
+      "authors": [],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      }
+     }
+    ],
+    "authored": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a2",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "ownerUid": "fixture-other",
+      "audience": "room",
+      "mode": "live",
+      "trigger": "on_progress",
+      "state": "active",
+      "policyVersion": 1,
+      "publication": {
+       "effectiveAudience": "room",
+       "outbound": "allowed"
+      },
+      "author": {
+       "maxAudience": "room",
+       "state": "active",
+       "consent": true
+      }
+     }
+    ]
+   },
+   {
+    "reports": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "review",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "group",
+       "outbound": "review"
+      },
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true
+       }
+      ],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      }
+     }
+    ],
+    "authored": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a2",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "ownerUid": "fixture-other",
+      "audience": "room",
+      "mode": "live",
+      "trigger": "on_progress",
+      "state": "active",
+      "policyVersion": 1,
+      "publication": {
+       "effectiveAudience": "room",
+       "outbound": "allowed"
+      },
+      "author": {
+       "maxAudience": "room",
+       "state": "active",
+       "consent": true
+      }
+     }
+    ]
+   },
+   {
+    "reports": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "review",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "group",
+       "outbound": "review"
+      },
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true,
+        "self": true
+       }
+      ],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "unknown",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      }
+     }
+    ],
+    "authored": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a2",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "ownerUid": "fixture-other",
+      "audience": "room",
+      "mode": "live",
+      "trigger": "on_progress",
+      "state": "active",
+      "policyVersion": 1,
+      "publication": {
+       "effectiveAudience": "room",
+       "outbound": "allowed"
+      },
+      "author": {
+       "maxAudience": "room",
+       "state": "active",
+       "consent": true
+      }
+     }
+    ]
+   },
+   {
+    "reports": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "review",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "group",
+       "outbound": "review"
+      },
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true,
+        "self": true
+       }
+      ],
+      "pending": {
+       "planId": "bad",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      }
+     }
+    ],
+    "authored": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a2",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "ownerUid": "fixture-other",
+      "audience": "room",
+      "mode": "live",
+      "trigger": "on_progress",
+      "state": "active",
+      "policyVersion": 1,
+      "publication": {
+       "effectiveAudience": "room",
+       "outbound": "allowed"
+      },
+      "author": {
+       "maxAudience": "room",
+       "state": "active",
+       "consent": true
+      }
+     }
+    ]
+   },
+   {
+    "reports": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "review",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "group",
+       "outbound": "review"
+      },
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true,
+        "self": true
+       }
+      ],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": "yes",
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      }
+     }
+    ],
+    "authored": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a2",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "ownerUid": "fixture-other",
+      "audience": "room",
+      "mode": "live",
+      "trigger": "on_progress",
+      "state": "active",
+      "policyVersion": 1,
+      "publication": {
+       "effectiveAudience": "room",
+       "outbound": "allowed"
+      },
+      "author": {
+       "maxAudience": "room",
+       "state": "active",
+       "consent": true
+      }
+     }
+    ]
+   },
+   {
+    "reports": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "review",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "group",
+       "outbound": "review"
+      },
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true,
+        "self": true
+       }
+      ],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "loud",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      }
+     }
+    ],
+    "authored": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a2",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "ownerUid": "fixture-other",
+      "audience": "room",
+      "mode": "live",
+      "trigger": "on_progress",
+      "state": "active",
+      "policyVersion": 1,
+      "publication": {
+       "effectiveAudience": "room",
+       "outbound": "allowed"
+      },
+      "author": {
+       "maxAudience": "room",
+       "state": "active",
+       "consent": true
+      }
+     }
+    ]
+   },
+   {
+    "reports": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "review",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "group",
+       "outbound": "review"
+      },
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true,
+        "self": true
+       }
+      ],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       },
+       "originalText": "含混"
+      }
+     }
+    ],
+    "authored": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a2",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "ownerUid": "fixture-other",
+      "audience": "room",
+      "mode": "live",
+      "trigger": "on_progress",
+      "state": "active",
+      "policyVersion": 1,
+      "publication": {
+       "effectiveAudience": "room",
+       "outbound": "allowed"
+      },
+      "author": {
+       "maxAudience": "room",
+       "state": "active",
+       "consent": true
+      }
+     }
+    ]
+   },
+   {
+    "reports": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "review",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "group",
+       "outbound": "review"
+      },
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true,
+        "self": true
+       }
+      ],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      }
+     }
+    ],
+    "authored": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a2",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "ownerUid": "",
+      "audience": "room",
+      "mode": "live",
+      "trigger": "on_progress",
+      "state": "active",
+      "policyVersion": 1,
+      "publication": {
+       "effectiveAudience": "room",
+       "outbound": "allowed"
+      },
+      "author": {
+       "maxAudience": "room",
+       "state": "active",
+       "consent": true
+      }
+     }
+    ]
+   },
+   {
+    "reports": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "review",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "group",
+       "outbound": "review"
+      },
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true,
+        "self": true
+       }
+      ],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      }
+     }
+    ],
+    "authored": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a2",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "ownerUid": "fixture-other",
+      "audience": "room",
+      "mode": "live",
+      "trigger": "on_progress",
+      "state": "active",
+      "policyVersion": 1,
+      "publication": {
+       "effectiveAudience": "room",
+       "outbound": "allowed"
+      },
+      "author": {
+       "maxAudience": "room",
+       "state": "self",
+       "consent": true
+      }
+     }
+    ]
+   },
+   {
+    "reports": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "review",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "group",
+       "outbound": "review"
+      },
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true,
+        "self": true
+       }
+      ],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      }
+     }
+    ],
+    "authored": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "ownerUid": "fixture-other",
+      "audience": "room",
+      "mode": "live",
+      "trigger": "on_progress",
+      "state": "active",
+      "policyVersion": 1,
+      "publication": {
+       "effectiveAudience": "room",
+       "outbound": "allowed"
+      },
+      "author": {
+       "maxAudience": "room",
+       "state": "active",
+       "consent": true
+      }
+     }
+    ]
+   },
+   {
+    "reports": [
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "review",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "group",
+       "outbound": "review"
+      },
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true,
+        "self": true
+       }
+      ],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      }
+     },
+     {
+      "reportId": "37345678-1234-4123-a123-0000000000a1",
+      "topicId": "12345678-1234-4123-a123-123456789ab1",
+      "agentId": "42345678-1234-4123-a123-0000000000a1",
+      "audience": "group",
+      "mode": "review",
+      "trigger": "on_result",
+      "expiresAtMs": 4000000000000,
+      "effectiveExpiresAtMs": 4000000000000,
+      "policyVersion": 2,
+      "state": "active",
+      "consent": true,
+      "createdAtMs": 1900000000000,
+      "updatedAtMs": 1900000000000,
+      "publication": {
+       "effectiveAudience": "group",
+       "outbound": "review"
+      },
+      "authors": [
+       {
+        "uid": "fixture-owner",
+        "maxAudience": "group",
+        "state": "active",
+        "consent": true,
+        "self": true
+       }
+      ],
+      "pending": {
+       "planId": "52345678-1234-4123-a123-0000000000a1",
+       "kind": "widen_auto",
+       "expiresAtMs": 1900000600000,
+       "plan": {
+        "target": {
+         "mode": "live",
+         "audience": "group",
+         "trigger": "on_progress",
+         "expiresAtMs": 4000000000000,
+         "taskDeadlineAtMs": null
+        },
+        "author": {
+         "uid": "fixture-owner",
+         "maxAudience": "group"
+        },
+        "checklist": {
+         "task": true,
+         "group": true,
+         "trigger": true,
+         "expiry": true,
+         "authors": true,
+         "policy": true
+        }
+       }
+      }
+     }
+    ],
+    "authored": []
+   }
+  ]
+ },
+ "submit": {
+  "request": {
+   "op": "room_report_submit",
+   "roomId": "12345678-1234-4123-a123-123456789abc",
+   "agentsV2": true,
+   "collabV1": true,
+   "reportId": "37345678-1234-4123-a123-0000000000a1",
+   "sourceEventId": "sFixtureSubmit000000000000000001",
+   "policyVersion": 2,
+   "phase": "terminal",
+   "terminalBasis": "result",
+   "artifactVersion": 1,
+   "occurredAt": 1900000000000,
+   "summary": {
+    "heading": "整理桌面进展摘要模板",
+    "bullets": [
+     "成果：完成固定模板预览",
+     "阻塞：等待群聊窗口确认"
+    ]
+   },
+   "manualApproval": {
+    "artifactVersion": 1,
+    "consent": true
+   }
+  },
+  "response": {
+   "code": "ok",
+   "outcome": "accepted",
+   "receipt": {
+    "reportId": "37345678-1234-4123-a123-0000000000a1",
+    "sourceEventId": "sFixtureSubmit000000000000000001",
+    "audience": "group",
+    "kind": "progress",
+    "state": "pending",
+    "phase": "progress",
+    "artifactVersion": 1,
+    "policyVersion": 2,
+    "attempts": 1,
+    "remoteId": null,
+    "needsCheck": false,
+    "uuid": "62345678-1234-4123-a123-0000000000a1"
+   }
+  },
+  "delivered": {
+   "code": "replayed",
+   "outcome": "replayed",
+   "receipt": {
+    "reportId": "37345678-1234-4123-a123-0000000000a1",
+    "sourceEventId": "sFixtureSubmit000000000000000001",
+    "audience": "group",
+    "kind": "terminal",
+    "state": "delivered",
+    "phase": "terminal",
+    "artifactVersion": 1,
+    "policyVersion": 2,
+    "attempts": 1,
+    "remoteId": "om_fixture_3",
+    "needsCheck": false,
+    "uuid": "62345678-1234-4123-a123-0000000000a1",
+    "terminalBasis": "result",
+    "snapshot": {
+     "audience": "group",
+     "phase": "terminal",
+     "terminalBasis": "result",
+     "round": 3,
+     "occurredAtMs": 1900000000000,
+     "artifactVersion": 1,
+     "policyVersion": 2
+    }
+   }
+  },
+  "terminal_exists": {
+   "code": "replayed",
+   "outcome": "terminal_exists",
+   "receipt": {
+    "reportId": "37345678-1234-4123-a123-0000000000a1",
+    "sourceEventId": "sFixtureSubmit000000000000000001",
+    "audience": "group",
+    "kind": "terminal",
+    "state": "delivered",
+    "phase": "terminal",
+    "artifactVersion": 1,
+    "policyVersion": 2,
+    "attempts": 1,
+    "remoteId": "om_fixture_3",
+    "needsCheck": false,
+    "uuid": "62345678-1234-4123-a123-0000000000a1",
+    "terminalBasis": "result",
+    "snapshot": {
+     "audience": "group",
+     "phase": "terminal",
+     "terminalBasis": "result",
+     "round": 3,
+     "occurredAtMs": 1900000000000,
+     "artifactVersion": 1,
+     "policyVersion": 2
+    }
+   }
+  },
+  "not_selected": {
+   "code": "ok",
+   "outcome": "not_selected",
+   "receipt": null
+  },
+  "review": {
+   "code": "review",
+   "outcome": "review",
+   "receipt": null
+  },
+  "invalid_response": [
+   {
+    "code": "ok",
+    "outcome": "accepted",
+    "receipt": {
+     "reportId": "37345678-1234-4123-a123-0000000000a1",
+     "sourceEventId": "sFixtureSubmit000000000000000001",
+     "audience": "group",
+     "kind": "progress",
+     "state": "pending",
+     "phase": "progress",
+     "artifactVersion": 1,
+     "policyVersion": 2,
+     "attempts": 1,
+     "remoteId": null,
+     "needsCheck": false,
+     "uuid": "62345678-1234-4123-a123-0000000000a1"
+    },
+    "extra": 1
+   },
+   {
+    "code": "ok",
+    "outcome": "accepted"
+   },
+   {
+    "code": "done",
+    "outcome": "accepted",
+    "receipt": {
+     "reportId": "37345678-1234-4123-a123-0000000000a1",
+     "sourceEventId": "sFixtureSubmit000000000000000001",
+     "audience": "group",
+     "kind": "progress",
+     "state": "pending",
+     "phase": "progress",
+     "artifactVersion": 1,
+     "policyVersion": 2,
+     "attempts": 1,
+     "remoteId": null,
+     "needsCheck": false,
+     "uuid": "62345678-1234-4123-a123-0000000000a1"
+    }
+   },
+   {
+    "code": "ok",
+    "outcome": "sent",
+    "receipt": {
+     "reportId": "37345678-1234-4123-a123-0000000000a1",
+     "sourceEventId": "sFixtureSubmit000000000000000001",
+     "audience": "group",
+     "kind": "progress",
+     "state": "pending",
+     "phase": "progress",
+     "artifactVersion": 1,
+     "policyVersion": 2,
+     "attempts": 1,
+     "remoteId": null,
+     "needsCheck": false,
+     "uuid": "62345678-1234-4123-a123-0000000000a1"
+    }
+   },
+   {
+    "code": "review",
+    "outcome": "accepted",
+    "receipt": null
+   },
+   {
+    "code": "review",
+    "outcome": "review",
+    "receipt": {
+     "reportId": "37345678-1234-4123-a123-0000000000a1",
+     "sourceEventId": "sFixtureSubmit000000000000000001",
+     "audience": "group",
+     "kind": "progress",
+     "state": "pending",
+     "phase": "progress",
+     "artifactVersion": 1,
+     "policyVersion": 2,
+     "attempts": 1,
+     "remoteId": null,
+     "needsCheck": false,
+     "uuid": "62345678-1234-4123-a123-0000000000a1"
+    }
+   },
+   {
+    "code": "review",
+    "outcome": "review",
+    "receipt": {
+     "reportId": "37345678-1234-4123-a123-0000000000a1",
+     "sourceEventId": "sFixtureSubmit000000000000000001",
+     "audience": "group",
+     "kind": "progress",
+     "state": "pending",
+     "phase": "progress",
+     "artifactVersion": 1,
+     "policyVersion": 2,
+     "attempts": 1,
+     "remoteId": null,
+     "needsCheck": false,
+     "uuid": "62345678-1234-4123-a123-0000000000a1"
+    }
+   },
+   {
+    "code": "ok",
+    "outcome": "accepted",
+    "receipt": {
+     "reportId": "37345678-1234-4123-a123-0000000000a1",
+     "sourceEventId": "sFixtureSubmit000000000000000001",
+     "audience": "group",
+     "kind": "progress",
+     "state": "pending",
+     "phase": "progress",
+     "artifactVersion": 1,
+     "policyVersion": 2,
+     "attempts": 1,
+     "remoteId": null,
+     "needsCheck": false
+    }
+   },
+   {
+    "code": "ok",
+    "outcome": "accepted",
+    "receipt": {
+     "reportId": "37345678-1234-4123-a123-0000000000a1",
+     "sourceEventId": "sFixtureSubmit000000000000000001",
+     "audience": "group",
+     "kind": "terminal",
+     "state": "pending",
+     "phase": "progress",
+     "artifactVersion": 1,
+     "policyVersion": 2,
+     "attempts": 1,
+     "remoteId": null,
+     "needsCheck": false,
+     "uuid": "62345678-1234-4123-a123-0000000000a1"
+    }
+   },
+   {
+    "code": "ok",
+    "outcome": "accepted",
+    "receipt": {
+     "reportId": "37345678-1234-4123-a123-0000000000a1",
+     "sourceEventId": "sFixtureSubmit000000000000000001",
+     "audience": "group",
+     "kind": "progress",
+     "state": "weird",
+     "phase": "progress",
+     "artifactVersion": 1,
+     "policyVersion": 2,
+     "attempts": 1,
+     "remoteId": null,
+     "needsCheck": false,
+     "uuid": "62345678-1234-4123-a123-0000000000a1"
+    }
+   },
+   {
+    "code": "ok",
+    "outcome": "accepted",
+    "receipt": {
+     "reportId": "37345678-1234-4123-a123-0000000000a1",
+     "sourceEventId": "sFixtureSubmit000000000000000001",
+     "audience": "group",
+     "kind": "progress",
+     "state": "pending",
+     "phase": "terminal",
+     "artifactVersion": 1,
+     "policyVersion": 2,
+     "attempts": 1,
+     "remoteId": null,
+     "needsCheck": false,
+     "uuid": "62345678-1234-4123-a123-0000000000a1"
+    }
+   },
+   {
+    "code": "ok",
+    "outcome": "accepted",
+    "receipt": {
+     "reportId": "37345678-1234-4123-a123-0000000000a1",
+     "sourceEventId": "bad id!",
+     "audience": "group",
+     "kind": "progress",
+     "state": "pending",
+     "phase": "progress",
+     "artifactVersion": 1,
+     "policyVersion": 2,
+     "attempts": 1,
+     "remoteId": null,
+     "needsCheck": false,
+     "uuid": "62345678-1234-4123-a123-0000000000a1"
+    }
+   },
+   {
+    "code": "ok",
+    "outcome": "accepted",
+    "receipt": {
+     "reportId": "37345678-1234-4123-a123-0000000000a1",
+     "sourceEventId": "sFixtureSubmit000000000000000001",
+     "audience": "group",
+     "kind": "progress",
+     "state": "pending",
+     "phase": "progress",
+     "artifactVersion": 1,
+     "policyVersion": 2,
+     "attempts": 1,
+     "remoteId": null,
+     "needsCheck": "no",
+     "uuid": "62345678-1234-4123-a123-0000000000a1"
+    }
+   },
+   {
+    "code": "ok",
+    "outcome": "accepted",
+    "receipt": {
+     "reportId": "37345678-1234-4123-a123-0000000000a1",
+     "sourceEventId": "sFixtureSubmit000000000000000001",
+     "audience": "group",
+     "kind": "progress",
+     "state": "pending",
+     "phase": "progress",
+     "artifactVersion": 1,
+     "policyVersion": 2,
+     "attempts": -1,
+     "remoteId": null,
+     "needsCheck": false,
+     "uuid": "62345678-1234-4123-a123-0000000000a1"
+    }
+   },
+   {
+    "code": "ok",
+    "outcome": "accepted",
+    "receipt": {
+     "reportId": "37345678-1234-4123-a123-0000000000a1",
+     "sourceEventId": "sFixtureSubmit000000000000000001",
+     "audience": "group",
+     "kind": "progress",
+     "state": "pending",
+     "phase": "progress",
+     "artifactVersion": 1,
+     "policyVersion": 2,
+     "attempts": 1,
+     "remoteId": null,
+     "needsCheck": false,
+     "uuid": "62345678-1234-4123-a123-0000000000a1",
+     "snapshot": {
+      "audience": "group",
+      "phase": "progress",
+      "round": 1,
+      "occurredAtMs": 1,
+      "artifactVersion": 1,
+      "policyVersion": 2,
+      "terminalBasis": "result"
+     }
+    }
+   },
+   {
+    "code": "ok",
+    "outcome": "accepted",
+    "receipt": {
+     "reportId": "37345678-1234-4123-a123-0000000000a1",
+     "sourceEventId": "sFixtureSubmit000000000000000001",
+     "audience": "group",
+     "kind": "progress",
+     "state": "pending",
+     "phase": "progress",
+     "artifactVersion": 1,
+     "policyVersion": 2,
+     "attempts": 1,
+     "remoteId": null,
+     "needsCheck": false,
+     "uuid": "62345678-1234-4123-a123-0000000000a1",
+     "snapshot": {
+      "audience": "group",
+      "phase": "progress",
+      "round": 0,
+      "occurredAtMs": 1,
+      "artifactVersion": 1,
+      "policyVersion": 2
+     }
+    }
+   },
+   {
+    "code": "ok",
+    "outcome": "not_selected",
+    "receipt": {
+     "reportId": "37345678-1234-4123-a123-0000000000a1",
+     "sourceEventId": "sFixtureSubmit000000000000000001",
+     "audience": "group",
+     "kind": "progress",
+     "state": "pending",
+     "phase": "progress",
+     "artifactVersion": 1,
+     "policyVersion": 2,
+     "attempts": 1,
+     "remoteId": null,
+     "needsCheck": false,
+     "uuid": "62345678-1234-4123-a123-0000000000a1"
+    }
+   },
+   {
+    "code": "ok",
+    "outcome": "terminal_exists",
+    "receipt": null
+   },
+   {
+    "code": "ok",
+    "outcome": "accepted",
+    "receipt": {
+     "reportId": "37345678-1234-4123-a123-0000000000a1",
+     "sourceEventId": "sFixtureSubmit000000000000000001",
+     "audience": "group",
+     "kind": "progress",
+     "state": "pending",
+     "phase": "progress",
+     "artifactVersion": 1,
+     "policyVersion": 2,
+     "attempts": 1,
+     "remoteId": null,
+     "needsCheck": false,
+     "uuid": "62345678-1234-4123-a123-0000000000a1",
+     "terminalBasis": "result"
+    }
+   }
+  ]
+ },
+ "receipt": {
+  "request": {
+   "op": "room_report_receipt",
+   "roomId": "12345678-1234-4123-a123-123456789abc",
+   "agentsV2": true,
+   "collabV1": true,
+   "reportId": "37345678-1234-4123-a123-0000000000a1",
+   "sourceEventId": "sFixtureSubmit000000000000000001"
+  },
+  "pending": {
+   "roomId": "12345678-1234-4123-a123-123456789abc",
+   "reportId": "37345678-1234-4123-a123-0000000000a1",
+   "sourceEventId": "sFixtureSubmit000000000000000001",
+   "audience": "group",
+   "kind": "progress",
+   "state": "pending",
+   "phase": "progress",
+   "artifactVersion": 1,
+   "policyVersion": 2,
+   "attempts": 1,
+   "remoteId": null,
+   "needsCheck": false,
+   "uuid": "62345678-1234-4123-a123-0000000000a1"
+  },
+  "delivered": {
+   "roomId": "12345678-1234-4123-a123-123456789abc",
+   "reportId": "37345678-1234-4123-a123-0000000000a1",
+   "sourceEventId": "sFixtureSubmit000000000000000001",
+   "audience": "group",
+   "kind": "terminal",
+   "state": "delivered",
+   "phase": "terminal",
+   "artifactVersion": 1,
+   "policyVersion": 2,
+   "attempts": 1,
+   "remoteId": "om_fixture_3",
+   "needsCheck": false,
+   "uuid": "62345678-1234-4123-a123-0000000000a1",
+   "terminalBasis": "result",
+   "snapshot": {
+    "audience": "group",
+    "phase": "terminal",
+    "terminalBasis": "result",
+    "round": 3,
+    "occurredAtMs": 1900000000000,
+    "artifactVersion": 1,
+    "policyVersion": 2
+   }
+  },
+  "none": {
+   "roomId": "12345678-1234-4123-a123-123456789abc",
+   "reportId": "37345678-1234-4123-a123-0000000000a1",
+   "sourceEventId": "sFixtureSubmit000000000000000001",
+   "state": "none"
+  },
+  "none_snapshot": {
+   "roomId": "12345678-1234-4123-a123-123456789abc",
+   "reportId": "37345678-1234-4123-a123-0000000000a1",
+   "sourceEventId": "sFixtureSubmit000000000000000001",
+   "state": "none",
+   "snapshot": {
+    "audience": "group",
+    "phase": "progress",
+    "round": 1,
+    "occurredAtMs": 1900000000000,
+    "artifactVersion": 1,
+    "policyVersion": 2
+   }
+  },
+  "merged": {
+   "roomId": "12345678-1234-4123-a123-123456789abc",
+   "reportId": "37345678-1234-4123-a123-0000000000a1",
+   "sourceEventId": "sFixtureSubmit000000000000000001",
+   "audience": "group",
+   "kind": "progress",
+   "state": "merged",
+   "phase": "progress",
+   "artifactVersion": 1,
+   "policyVersion": 2,
+   "attempts": 1,
+   "remoteId": null,
+   "needsCheck": false,
+   "uuid": "62345678-1234-4123-a123-0000000000a1",
+   "merged": true,
+   "mergedInto": "62345678-1234-4123-a123-0000000000a9"
+  },
+  "uncertain": {
+   "roomId": "12345678-1234-4123-a123-123456789abc",
+   "reportId": "37345678-1234-4123-a123-0000000000a1",
+   "sourceEventId": "sFixtureSubmit000000000000000001",
+   "audience": "group",
+   "kind": "progress",
+   "state": "uncertain",
+   "phase": "progress",
+   "artifactVersion": 1,
+   "policyVersion": 2,
+   "attempts": 1,
+   "remoteId": null,
+   "needsCheck": true,
+   "uuid": "62345678-1234-4123-a123-0000000000a1"
+  },
+  "invalid": [
+   {
+    "roomId": "12345678-1234-4123-a123-123456789abc",
+    "reportId": "37345678-1234-4123-a123-0000000000a1",
+    "sourceEventId": "sFixtureSubmit000000000000000001",
+    "audience": "group",
+    "kind": "progress",
+    "state": "pending",
+    "phase": "progress",
+    "artifactVersion": 1,
+    "policyVersion": 2,
+    "attempts": 1,
+    "remoteId": null,
+    "needsCheck": false,
+    "uuid": "62345678-1234-4123-a123-0000000000a1",
+    "extra": 1
+   },
+   {
+    "reportId": "37345678-1234-4123-a123-0000000000a1",
+    "sourceEventId": "sFixtureSubmit000000000000000001",
+    "audience": "group",
+    "kind": "progress",
+    "state": "pending",
+    "phase": "progress",
+    "artifactVersion": 1,
+    "policyVersion": 2,
+    "attempts": 1,
+    "remoteId": null,
+    "needsCheck": false,
+    "uuid": "62345678-1234-4123-a123-0000000000a1"
+   },
+   {
+    "roomId": "12345678-1234-4123-a123-123456789abc",
+    "reportId": "37345678-1234-4123-a123-0000000000a1",
+    "sourceEventId": "sFixtureSubmit000000000000000001",
+    "audience": "group",
+    "kind": "progress",
+    "state": "done",
+    "phase": "progress",
+    "artifactVersion": 1,
+    "policyVersion": 2,
+    "attempts": 1,
+    "remoteId": null,
+    "needsCheck": false,
+    "uuid": "62345678-1234-4123-a123-0000000000a1"
+   },
+   {
+    "roomId": "12345678-1234-4123-a123-123456789abc",
+    "reportId": "bad",
+    "sourceEventId": "sFixtureSubmit000000000000000001",
+    "audience": "group",
+    "kind": "progress",
+    "state": "pending",
+    "phase": "progress",
+    "artifactVersion": 1,
+    "policyVersion": 2,
+    "attempts": 1,
+    "remoteId": null,
+    "needsCheck": false,
+    "uuid": "62345678-1234-4123-a123-0000000000a1"
+   },
+   {
+    "roomId": "12345678-1234-4123-a123-123456789abc",
+    "reportId": "37345678-1234-4123-a123-0000000000a1",
+    "sourceEventId": "sFixtureSubmit000000000000000001",
+    "state": "none",
+    "kind": "progress"
+   },
+   {
+    "roomId": "12345678-1234-4123-a123-123456789abc",
+    "reportId": "37345678-1234-4123-a123-0000000000a1",
+    "sourceEventId": "sFixtureSubmit000000000000000001",
+    "state": "none",
+    "extra": 1
+   },
+   {
+    "roomId": "12345678-1234-4123-a123-123456789abc",
+    "reportId": "37345678-1234-4123-a123-0000000000a1",
+    "sourceEventId": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "state": "none"
+   },
+   {
+    "roomId": "12345678-1234-4123-a123-123456789abc",
+    "reportId": "37345678-1234-4123-a123-0000000000a1",
+    "sourceEventId": "sFixtureSubmit000000000000000001",
+    "audience": "group",
+    "state": "pending",
+    "phase": "progress",
+    "artifactVersion": 1,
+    "policyVersion": 2,
+    "attempts": 1,
+    "remoteId": null,
+    "needsCheck": false,
+    "uuid": "62345678-1234-4123-a123-0000000000a1"
+   },
+   {
+    "roomId": "12345678-1234-4123-a123-123456789abc",
+    "reportId": "37345678-1234-4123-a123-0000000000a1",
+    "sourceEventId": "sFixtureSubmit000000000000000001",
+    "audience": "group",
+    "kind": "progress",
+    "state": "pending",
+    "phase": "progress",
+    "artifactVersion": 1,
+    "policyVersion": 2,
+    "attempts": 1,
+    "remoteId": null,
+    "needsCheck": false,
+    "uuid": "bad"
+   },
+   {
+    "roomId": "12345678-1234-4123-a123-123456789abc",
+    "reportId": "37345678-1234-4123-a123-0000000000a1",
+    "sourceEventId": "sFixtureSubmit000000000000000001",
+    "audience": "group",
+    "kind": "progress",
+    "state": "pending",
+    "phase": "progress",
+    "artifactVersion": 1,
+    "policyVersion": 2,
+    "attempts": 1,
+    "remoteId": null,
+    "needsCheck": false,
+    "uuid": "62345678-1234-4123-a123-0000000000a1",
+    "merged": "yes"
+   },
+   {
+    "roomId": "12345678-1234-4123-a123-123456789abc",
+    "reportId": "37345678-1234-4123-a123-0000000000a1",
+    "sourceEventId": "sFixtureSubmit000000000000000001",
+    "audience": "group",
+    "kind": "progress",
+    "state": "pending",
+    "phase": "progress",
+    "artifactVersion": 1,
+    "policyVersion": 2,
+    "attempts": 1,
+    "remoteId": null,
+    "needsCheck": false,
+    "uuid": "62345678-1234-4123-a123-0000000000a1",
+    "mergedInto": "bad"
+   },
+   {
+    "reportId": "37345678-1234-4123-a123-0000000000a1",
+    "sourceEventId": "sFixtureSubmit000000000000000001",
+    "audience": "group",
+    "kind": "progress",
+    "state": "pending",
+    "phase": "progress",
+    "artifactVersion": 1,
+    "policyVersion": 2,
+    "attempts": 1,
+    "remoteId": null,
+    "needsCheck": false,
+    "uuid": "62345678-1234-4123-a123-0000000000a1"
+   },
+   {
+    "roomId": "bad",
+    "reportId": "37345678-1234-4123-a123-0000000000a1",
+    "sourceEventId": "sFixtureSubmit000000000000000001",
+    "audience": "group",
+    "kind": "progress",
+    "state": "pending",
+    "phase": "progress",
+    "artifactVersion": 1,
+    "policyVersion": 2,
+    "attempts": 1,
+    "remoteId": null,
+    "needsCheck": false,
+    "uuid": "62345678-1234-4123-a123-0000000000a1"
+   }
+  ]
+ },
+ "decide": {
+  "request": {
+   "op": "room_report_decide",
+   "roomId": "12345678-1234-4123-a123-123456789abc",
+   "agentsV2": true,
+   "collabV1": true,
+   "reportId": "37345678-1234-4123-a123-0000000000a1",
+   "requestId": "d0000000000000000000000000000001",
+   "expectedVersion": 2,
+   "decision": "update",
+   "mode": "live",
+   "trigger": "on_progress"
+  },
+  "updated": {
+   "code": "ok",
+   "outcome": "allow",
+   "reportId": "37345678-1234-4123-a123-0000000000a1",
+   "policyVersion": 3,
+   "publication": {
+    "effectiveAudience": "group",
+    "outbound": "allowed"
+   }
+  },
+  "confirm_required": {
+   "code": "confirm_required",
+   "outcome": "require_confirm",
+   "reportId": "37345678-1234-4123-a123-0000000000a1",
+   "policyVersion": 2,
+   "publication": {
+    "effectiveAudience": "group",
+    "outbound": "review"
+   },
+   "pending": {
+    "planId": "52345678-1234-4123-a123-0000000000a1",
+    "kind": "widen_auto",
+    "expiresAtMs": 1900000600000,
+    "plan": {
+     "target": {
+      "mode": "live",
+      "audience": "group",
+      "trigger": "on_progress",
+      "expiresAtMs": 4000000000000,
+      "taskDeadlineAtMs": null
+     },
+     "author": {
+      "uid": "fixture-owner",
+      "maxAudience": "group"
+     },
+     "checklist": {
+      "task": true,
+      "group": true,
+      "trigger": true,
+      "expiry": true,
+      "authors": true,
+      "policy": true
+     }
+    }
+   }
+  },
+  "stopped": {
+   "code": "stopped",
+   "outcome": "stop",
+   "reportId": "37345678-1234-4123-a123-0000000000a1",
+   "policyVersion": 3,
+   "publication": {
+    "effectiveAudience": "group",
+    "outbound": "stopped"
+   }
+  },
+  "confirmed": {
+   "code": "confirmed",
+   "outcome": "allow",
+   "reportId": "37345678-1234-4123-a123-0000000000a1",
+   "policyVersion": 3,
+   "publication": {
+    "effectiveAudience": "group",
+    "outbound": "allowed"
+   },
+   "state": "active",
+   "mode": "live",
+   "audience": "group",
+   "trigger": "on_progress",
+   "expiresAtMs": 4000000000000,
+   "effectiveExpiresAtMs": 4000000000000,
+   "topicId": "12345678-1234-4123-a123-123456789ab1"
+  },
+  "withdrawn": {
+   "code": "withdrawn",
+   "reportId": "37345678-1234-4123-a123-0000000000a1",
+   "policyVersion": 2,
+   "publication": {
+    "effectiveAudience": "group",
+    "outbound": "review"
+   }
+  },
+  "no_pending": {
+   "code": "no_pending",
+   "reportId": "37345678-1234-4123-a123-0000000000a1",
+   "policyVersion": 2,
+   "publication": {
+    "effectiveAudience": "group",
+    "outbound": "review"
+   },
+   "outcome": "reject_conflict"
+  },
+  "invalid": [
+   {
+    "code": "ok",
+    "reportId": "37345678-1234-4123-a123-0000000000a1",
+    "extra": 1
+   },
+   {
+    "reportId": "37345678-1234-4123-a123-0000000000a1"
+   },
+   {
+    "code": "done",
+    "reportId": "37345678-1234-4123-a123-0000000000a1"
+   },
+   {
+    "code": "ok",
+    "reportId": "bad"
+   },
+   {
+    "code": "ok",
+    "reportId": "37345678-1234-4123-a123-0000000000a1",
+    "policyVersion": 0
+   },
+   {
+    "code": "ok",
+    "reportId": "37345678-1234-4123-a123-0000000000a1",
+    "publication": {
+     "effectiveAudience": "group"
+    }
+   },
+   {
+    "code": "ok",
+    "reportId": "37345678-1234-4123-a123-0000000000a1",
+    "pending": {
+     "planId": "52345678-1234-4123-a123-0000000000a1",
+     "kind": "widen_auto",
+     "expiresAtMs": 1900000600000,
+     "plan": {
+      "target": {
+       "mode": "live",
+       "audience": "group",
+       "trigger": "on_progress",
+       "expiresAtMs": 4000000000000,
+       "taskDeadlineAtMs": null
+      },
+      "author": {
+       "uid": "fixture-owner",
+       "maxAudience": "group"
+      },
+      "checklist": {
+       "task": true,
+       "group": true,
+       "trigger": true,
+       "expiry": true,
+       "authors": true,
+       "policy": true
+      }
+     }
+    },
+    "mode": "push"
+   },
+   {
+    "code": "ok",
+    "reportId": "37345678-1234-4123-a123-0000000000a1",
+    "state": "paused"
+   },
+   {
+    "code": "ok",
+    "reportId": "37345678-1234-4123-a123-0000000000a1",
+    "outcome": "maybe"
+   },
+   {
+    "code": "confirm_required",
+    "pending": {
+     "kind": "widen_auto",
+     "expiresAtMs": 1900000600000,
+     "plan": {
+      "target": {
+       "mode": "live",
+       "audience": "group",
+       "trigger": "on_progress",
+       "expiresAtMs": 4000000000000,
+       "taskDeadlineAtMs": null
+      },
+      "author": {
+       "uid": "fixture-owner",
+       "maxAudience": "group"
+      },
+      "checklist": {
+       "task": true,
+       "group": true,
+       "trigger": true,
+       "expiry": true,
+       "authors": true,
+       "policy": true
+      }
+     }
+    }
+   }
+  ]
+ }
+}

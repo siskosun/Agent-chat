@@ -8,7 +8,7 @@ from xinghuan.core import WAIT_LIMIT, Engine
 from xinghuan.group_client import GroupClient, reserved
 from xinghuan.group_turn import Reason
 from xinghuan.service import Service
-from xinghuan.tea import Disconnected, Gone, Tea
+from xinghuan.tea import Disconnected, Gone, Refused, Tea
 from xinghuan.vault import Vault
 
 
@@ -1277,6 +1277,7 @@ def test_dual_device_switch_stays_isolated(group):
 # ---------------------------------------------------------------------------
 
 import json
+import re
 import time
 import uuid
 from pathlib import Path
@@ -1426,6 +1427,50 @@ class AgentsAPI:
         "room_bind": {"op", "roomId", "slot", "consent", "mode"},
         "room_unbind": {"op", "roomId"},
         "room_poll": {"op", "roomId"},
+        "room_report_get": {"op", "roomId", "agentsV2", "collabV1", "reportId"},
+        "room_report_receipt": {
+            "op",
+            "roomId",
+            "agentsV2",
+            "collabV1",
+            "reportId",
+            "sourceEventId",
+        },
+        "room_report_submit": {
+            "op",
+            "roomId",
+            "agentsV2",
+            "collabV1",
+            "reportId",
+            "sourceEventId",
+            "policyVersion",
+            "phase",
+            "terminalBasis",
+            "artifactVersion",
+            "occurredAt",
+            "summary",
+            "manualApproval",
+        },
+        "room_report_decide": {
+            "op",
+            "roomId",
+            "agentsV2",
+            "collabV1",
+            "reportId",
+            "requestId",
+            "expectedVersion",
+            "decision",
+            "mode",
+            "trigger",
+            "audience",
+            "expiresAtMs",
+            "taskDeadlineAtMs",
+            "taskExpiresAtMs",
+            "text",
+            "maxAudience",
+            "planId",
+            "consent",
+        },
     }
 
     def __init__(self, v2=True):
@@ -1471,6 +1516,31 @@ class AgentsAPI:
         self.lose_decide = False
         self.force_code = None
         self.tamper = None
+        # C03 progress reports: opt-in state machine; None keeps the server double inert.
+        self.reports = None
+        self.report_enabled = True
+        self.report_rows = {}
+        self.authored_reports = []
+        self.report_events = {}
+        self.report_terminals = {}
+        self.report_manual = {}
+        self.report_decisions = {}
+        self.report_rounds = {}
+        self.report_deliver = False
+        self.report_lose_submit = False
+        self.report_lose_decide = False
+        self.report_quarantine = False
+        self.report_stale_event = False
+        self.report_widen = False
+        self.report_error = None
+        self.report_decide_error = None
+        # Persistent decide refusal, shaped like halo's HTTP error token (forbidden/unavailable).
+        self.report_decide_refuse = None
+        self.report_decide_reply = None
+        self.report_receipt_overrides = {}
+        self.report_tamper = None
+        self.report_receipt_lost = False
+        self.report_clock = None
 
     def config(self, secret="test"):
         return dict(self.devices[secret])
@@ -1646,6 +1716,437 @@ class AgentsAPI:
             raise Offline("response lost after commit")
         return answer(out)
 
+    def add_report(
+        self,
+        topic_id,
+        agent_id=None,
+        mode="review",
+        trigger="on_result",
+        audience="group",
+        expires=None,
+        policy_version=1,
+        state="active",
+        outbound=None,
+        owner="owner",
+        label=None,
+    ):
+        """Register one owner ReportOwnerView (C01) for the current room."""
+        n = len(self.report_rows) + 1
+        report_id = f"37345678-1234-4123-a123-{n:012d}"
+        until = 4000000000000 if expires is None else expires
+        if outbound is None:
+            outbound = "review" if mode == "review" else "allowed"
+        row = {
+            "reportId": report_id,
+            "topicId": topic_id,
+            "audience": audience,
+            "mode": mode,
+            "trigger": trigger,
+            "expiresAtMs": until,
+            "effectiveExpiresAtMs": until,
+            "policyVersion": policy_version,
+            "state": state,
+            "consent": True,
+            "createdAtMs": 1900000000000,
+            "updatedAtMs": 1900000000000,
+            "publication": {"effectiveAudience": audience, "outbound": outbound},
+            "authors": [
+                {
+                    "uid": owner,
+                    "maxAudience": audience,
+                    "state": "active",
+                    "consent": True,
+                    "self": True,
+                }
+            ],
+            "_owner": owner,
+        }
+        if outbound in ("stopped", "frozen", "expired"):
+            row["effectiveExpiresAtMs"] = until
+        if agent_id is not None:
+            row["agentId"] = agent_id
+        del label
+        self.report_rows[report_id] = row
+        return report_id
+
+    def report_view(self, report_id):
+        row = deepcopy(self.report_rows[report_id])
+        row.pop("_owner", None)
+        row.pop("_phase", None)
+        return row
+
+    def report_calls(self):
+        return [c for c in self.calls if c["op"].startswith("room_report_")]
+
+    def _report_now_ms(self):
+        return int(self.report_clock()) * 1000 if self.report_clock else 1900000000000
+
+    @staticmethod
+    def _report_id_ok(value):
+        try:
+            return type(value) is str and str(uuid.UUID(value)) == value
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _report_summary_ok(summary):
+        if not isinstance(summary, dict) or not ({"heading"} <= set(summary) <= {"heading", "bullets"}):
+            return False
+        heading = summary["heading"]
+        if type(heading) is not str or not heading.strip() or len(heading) > 120:
+            return False
+        bullets = summary.get("bullets", [])
+        if type(bullets) is not list or len(bullets) > 6:
+            return False
+        return all(type(b) is str and 1 <= len(b) <= 280 and b.strip() for b in bullets)
+
+    def _report_selected(self, row, phase):
+        """C02 trigger x mode selection for a submission without manualApproval."""
+        mode, trigger = row["mode"], row["trigger"]
+        if mode in ("review", "off"):
+            return False
+        terminal = phase == "terminal"
+        changed = row.get("_phase") != phase
+        if trigger == "manual":
+            return False
+        if trigger == "on_result":
+            selected = terminal
+        elif trigger == "on_milestone":
+            selected = terminal or changed
+        elif trigger == "on_progress":
+            selected = True
+        else:
+            return False
+        if selected and mode == "final" and not terminal:
+            selected = False
+        if selected and mode == "milestone" and not terminal and not changed:
+            selected = False
+        return selected
+
+    def _report_submit(self, me, body):
+        if any(v is None for v in body.values()):
+            raise Problem("茶室请求被拒绝")
+        keys = {
+            "op",
+            "roomId",
+            "agentsV2",
+            "collabV1",
+            "reportId",
+            "sourceEventId",
+            "policyVersion",
+            "phase",
+            "artifactVersion",
+            "occurredAt",
+            "summary",
+        }
+        if not (keys <= set(body) <= keys | {"terminalBasis", "manualApproval"}):
+            raise Problem("茶室请求被拒绝")
+        rid = body["reportId"]
+        row = self.report_rows.get(rid)
+        if row is None or row["_owner"] != me["uid"]:
+            raise Gone("未找到当前邀请，可能已到期")
+        if self.report_error is not None:
+            error, self.report_error = self.report_error, None
+            raise error
+        sid = body["sourceEventId"]
+        if type(sid) is not str or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid):
+            raise Refused("提交编号无效", "invalid")
+        phase = body["phase"]
+        basis = body.get("terminalBasis")
+        if phase not in ("started", "progress", "blocked", "terminal"):
+            raise Refused("阶段无效", "invalid")
+        if (phase == "terminal") != (basis in ("result", "not_reproduced", "failed")):
+            raise Refused("终态依据不匹配", "invalid")
+        if not self._report_summary_ok(body["summary"]):
+            raise Refused("摘要格式错误", "invalid")
+        if type(body["artifactVersion"]) is not int or body["artifactVersion"] < 1:
+            raise Refused("工作版本无效", "invalid")
+        occurred = body["occurredAt"]
+        if type(occurred) is not int or occurred <= 0 or occurred > self._report_now_ms() + 300000:
+            raise Refused("更新时间无效", "invalid")
+        if body["policyVersion"] != row["policyVersion"]:
+            raise Refused("汇报策略已变化", "stale_policy")
+        if self.report_stale_event:
+            raise Refused("事件已过期", "stale_event")
+        outbound = row["publication"]["outbound"]
+        if outbound in ("stopped", "frozen", "expired"):
+            raise Refused("约定不可发送", outbound)
+        if self.report_quarantine:
+            raise Refused("存在待核对的发送", "uncertain")
+        manual = body.get("manualApproval")
+        if manual is not None and manual != {
+            "artifactVersion": body["artifactVersion"],
+            "consent": True,
+        }:
+            raise Refused("手动批准无效", "invalid")
+        if outbound == "allowed" and manual is not None:
+            raise Refused("当前约定不接受手动批准", "invalid")
+        if manual is None:
+            if outbound == "review":
+                return self._report_answer({"code": "review", "outcome": "review", "receipt": None})
+            if not self._report_selected(row, phase):
+                return self._report_answer({"code": "ok", "outcome": "not_selected", "receipt": None})
+        digest = json.dumps(body, sort_keys=True, ensure_ascii=False)
+        prior = self.report_events.get((rid, sid))
+        if prior is not None:
+            if prior["digest"] != digest:
+                raise Refused("同一编号携带了不同内容", "conflict")
+            return self._report_answer(
+                {"code": "replayed", "outcome": "replayed", "receipt": deepcopy(prior["receipt"])}
+            )
+        audience = row["publication"]["effectiveAudience"]
+        av = body["artifactVersion"]
+        if manual is not None and (rid, av) in self.report_manual:
+            first = self.report_manual[(rid, av)]
+            if (rid, first) not in self.report_events:
+                self.report_manual.pop((rid, av), None)
+        if manual is not None and (rid, av) in self.report_manual:
+            first = self.report_manual[(rid, av)]
+            return self._report_answer(
+                {
+                    "code": "replayed",
+                    "outcome": "replayed",
+                    "receipt": deepcopy(self.report_events[(rid, first)]["receipt"]),
+                }
+            )
+        if phase == "terminal" and (rid, audience) in self.report_terminals:
+            first = self.report_terminals[(rid, audience)]
+            if (rid, first) not in self.report_events:
+                self.report_terminals.pop((rid, audience), None)
+        if phase == "terminal" and (rid, audience) in self.report_terminals:
+            first = self.report_terminals[(rid, audience)]
+            return self._report_answer(
+                {
+                    "code": "replayed",
+                    "outcome": "terminal_exists",
+                    "receipt": deepcopy(self.report_events[(rid, first)]["receipt"]),
+                }
+            )
+        receipt = {
+            "reportId": rid,
+            "sourceEventId": sid,
+            "audience": audience,
+            "kind": "terminal" if phase == "terminal" else "progress",
+            "state": "pending",
+            "phase": phase,
+            "artifactVersion": av,
+            "policyVersion": row["policyVersion"],
+            "attempts": 1,
+            "remoteId": None,
+            "needsCheck": False,
+            "uuid": str(uuid.uuid4()),
+        }
+        if phase == "terminal":
+            receipt["terminalBasis"] = basis
+        if self.report_deliver:
+            round_no = self.report_rounds.get((rid, audience), 0) + 1
+            self.report_rounds[(rid, audience)] = round_no
+            receipt["state"] = "delivered"
+            receipt["remoteId"] = "om_fixture_" + str(round_no)
+            snapshot = {
+                "audience": audience,
+                "phase": phase,
+                "round": round_no,
+                "occurredAtMs": occurred,
+                "artifactVersion": av,
+                "policyVersion": row["policyVersion"],
+            }
+            if phase == "terminal":
+                snapshot["terminalBasis"] = basis
+            receipt["snapshot"] = snapshot
+            row["_phase"] = phase
+        self.report_events[(rid, sid)] = {"digest": digest, "receipt": receipt}
+        if phase == "terminal":
+            self.report_terminals[(rid, audience)] = sid
+        if manual is not None:
+            self.report_manual[(rid, av)] = sid
+        out = {
+            "code": "ok",
+            "outcome": "delivered" if receipt["state"] == "delivered" else "accepted",
+            "receipt": deepcopy(receipt),
+        }
+        out = self._report_answer(out)
+        if self.report_lose_submit:
+            self.report_lose_submit = False
+            raise Offline("response lost after commit")
+        return out
+
+    def _report_answer(self, out):
+        return self.report_tamper(out) if self.report_tamper is not None else out
+
+    def _report_receipt(self, me, body):
+        if set(body) != {"op", "roomId", "agentsV2", "collabV1", "reportId", "sourceEventId"}:
+            raise Problem("茶室请求被拒绝")
+        rid, sid = body["reportId"], body["sourceEventId"]
+        row = self.report_rows.get(rid)
+        if row is None or row["_owner"] != me["uid"]:
+            raise Gone("未找到当前邀请，可能已到期")
+        if self.report_error is not None:
+            error, self.report_error = self.report_error, None
+            raise error
+        if self.report_receipt_lost:
+            self.report_receipt_lost = False
+            raise Offline("receipt unavailable")
+        event = self.report_events.get((rid, sid))
+        if event is None:
+            return {"roomId": self.room["roomId"], "reportId": rid, "sourceEventId": sid, "state": "none"}
+        receipt = deepcopy(event["receipt"])
+        receipt.update(self.report_receipt_overrides.pop((rid, sid), {}))
+        return {"roomId": self.room["roomId"], **receipt}
+
+    def _report_publication(self, row):
+        return deepcopy(row["publication"])
+
+    def _report_decide(self, me, body):
+        if any(v is None for v in body.values()):
+            raise Problem("茶室请求被拒绝")
+        required = {"op", "roomId", "agentsV2", "collabV1", "reportId", "requestId", "decision"}
+        optional = {
+            "expectedVersion",
+            "mode",
+            "trigger",
+            "audience",
+            "expiresAtMs",
+            "taskDeadlineAtMs",
+            "taskExpiresAtMs",
+            "text",
+            "maxAudience",
+            "planId",
+            "consent",
+        }
+        if not (required <= set(body) <= required | optional):
+            raise Problem("茶室请求被拒绝")
+        request_id = body["requestId"]
+        if type(request_id) is not str or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", request_id):
+            raise Problem("茶室请求被拒绝")
+        decision = body["decision"]
+        if decision not in (
+            "stop",
+            "update",
+            "confirm",
+            "withdraw",
+            "instruction",
+            "author_consent",
+            "author_revoke",
+        ):
+            raise Problem("茶室请求被拒绝")
+        if self.report_decide_error is not None:
+            error, self.report_decide_error = self.report_decide_error, None
+            raise error
+        if self.report_decide_refuse:
+            # halo need(false, message, status): http.ts copies the default token into `error`.
+            raise Refused("茶室拒绝了本次操作，请核对人员及设备权限", self.report_decide_refuse)
+        rid = body["reportId"]
+        row = self.report_rows.get(rid)
+        if row is None or row["_owner"] != me["uid"]:
+            raise Gone("未找到当前邀请，可能已到期")
+        digest = json.dumps(body, sort_keys=True, ensure_ascii=False)
+        key = (me["uid"], request_id)
+        prior = self.report_decisions.get(key)
+        if prior is not None:
+            if prior[0] != digest:
+                raise Refused("同一请求编号携带了不同内容", "conflict")
+            return deepcopy(prior[1])
+        if self.report_decide_reply is not None:
+            forced, self.report_decide_reply = self.report_decide_reply, None
+            return deepcopy(forced)
+        out = self._report_decide_apply(row, body, decision)
+        if out["code"] not in ("ok", "stopped", "confirmed", "withdrawn"):
+            return out
+        self.report_decisions[key] = (digest, deepcopy(out))
+        if self.report_lose_decide:
+            self.report_lose_decide = False
+            raise Offline("response lost after commit")
+        return out
+
+    def _report_decide_apply(self, row, body, decision):
+        rid = row["reportId"]
+        version = row["policyVersion"]
+
+        def reply(code, pending=None):
+            out = {
+                "reportId": rid,
+                "code": code,
+                "policyVersion": row["policyVersion"],
+                "publication": self._report_publication(row),
+            }
+            if pending is not None:
+                out["pending"] = deepcopy(pending)
+            return out
+
+        if body.get("expectedVersion") != version:
+            return reply("stale_revision")
+        if decision == "update":
+            mode = body.get("mode", row["mode"])
+            trigger = body.get("trigger", row["trigger"])
+            if mode not in ("review", "final", "milestone", "live", "off"):
+                return reply("invalid")
+            if trigger not in ("manual", "on_result", "on_milestone", "on_progress"):
+                return reply("invalid")
+            if (mode == "final" and trigger != "on_result") or (
+                mode == "milestone" and trigger != "on_milestone"
+            ):
+                return reply("invalid")
+            if self.report_widen and mode in ("final", "milestone", "live"):
+                self.report_widen = False
+                pending = {
+                    "planId": str(uuid.uuid4()),
+                    "kind": "widen_auto",
+                    "expiresAtMs": self._report_now_ms() + 600000,
+                    "plan": {
+                        "target": {
+                            "mode": mode,
+                            "audience": row["audience"],
+                            "trigger": trigger,
+                            "expiresAtMs": row["expiresAtMs"],
+                            "taskDeadlineAtMs": None,
+                        },
+                        "author": None,
+                        "checklist": {
+                            "task": True,
+                            "group": True,
+                            "trigger": True,
+                            "expiry": True,
+                            "authors": True,
+                            "policy": True,
+                        },
+                    },
+                }
+                row["pending"] = pending
+                return reply("confirm_required", pending)
+            row["mode"], row["trigger"] = mode, trigger
+            row["policyVersion"] = version + 1
+            row["publication"]["outbound"] = "review" if mode == "review" else "allowed"
+            row.pop("pending", None)
+            return reply("ok")
+        if decision == "stop":
+            row["mode"] = "off"
+            row["policyVersion"] = version + 1
+            row["publication"]["outbound"] = "stopped"
+            row.pop("pending", None)
+            return reply("stopped")
+        if decision == "withdraw":
+            pending = row.get("pending")
+            if pending is None or body.get("planId") != pending["planId"]:
+                return reply("no_pending")
+            row.pop("pending", None)
+            return reply("withdrawn")
+        if decision == "confirm":
+            pending = row.get("pending")
+            if pending is None:
+                return reply("no_pending")
+            if body.get("planId") != pending["planId"] or body.get("consent") is not True:
+                return reply("stale_revision")
+            if self._report_now_ms() >= pending["expiresAtMs"]:
+                return reply("expired")
+            target = pending["plan"]["target"]
+            row["mode"], row["trigger"] = target["mode"], target["trigger"]
+            row["policyVersion"] = version + 1
+            row["publication"]["outbound"] = "review" if target["mode"] == "review" else "allowed"
+            row.pop("pending", None)
+            return reply("confirmed")
+        return reply("invalid")
+
     def ops(self, op):
         return [c for c in self.calls if c["op"] == op]
 
@@ -1667,6 +2168,10 @@ class AgentsAPI:
             "room_inbox",
             "room_decide",
             "room_receipt",
+            "room_report_get",
+            "room_report_submit",
+            "room_report_receipt",
+            "room_report_decide",
         ) and body.get("agentsV2") is not True:
             raise Problem("茶室请求被拒绝")
         if op == "me":
@@ -1883,6 +2388,38 @@ class AgentsAPI:
             if body.get("agentsV2") is not True or body.get("collabV1") is not True:
                 raise Problem("茶室请求被拒绝")
             return self._inbox_call(op, me, body)
+        if op.startswith("room_report_"):
+            if self.reports is None:
+                raise Problem("茶室请求被拒绝")
+            if not self.report_enabled or self.room["state"] == "ended":
+                raise Gone("未找到当前邀请，可能已到期")
+            if body.get("collabV1") is not True:
+                raise Problem("茶室请求被拒绝")
+            if body.get("roomId") != self.room["roomId"]:
+                raise Gone("未找到当前邀请，可能已到期")
+            if op == "room_report_get":
+                if not ({"op", "roomId", "agentsV2", "collabV1"} <= set(body)):
+                    raise Problem("茶室请求被拒绝")
+                rid = body.get("reportId")
+                if rid is not None and not self._report_id_ok(rid):
+                    raise Problem("茶室请求被拒绝")
+                mine = [
+                    self.report_view(r["reportId"])
+                    for r in self.report_rows.values()
+                    if r["_owner"] == me["uid"] and (rid is None or r["reportId"] == rid)
+                ]
+                authored = [
+                    deepcopy(a)
+                    for a in self.authored_reports
+                    if rid is None or a["reportId"] == rid
+                ]
+                out = {"reports": mine, "authored": authored}
+                return self.report_tamper(out) if self.report_tamper is not None else out
+            if op == "room_report_submit":
+                return self._report_submit(me, body)
+            if op == "room_report_receipt":
+                return self._report_receipt(me, body)
+            return self._report_decide(me, body)
         if op == "room_agent_unbind":
             a = self.agents.get(body["agentId"])
             if a is None:

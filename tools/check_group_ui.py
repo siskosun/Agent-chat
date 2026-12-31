@@ -1,6 +1,7 @@
 """Exercise the real service and dialog with offline HTTP and Codex doubles."""
 
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -1168,6 +1169,601 @@ def verify_inbox(home):
         assert not service.worker.is_alive()
 
 
+def verify_report(home):
+    """C03: progress report box is off by default, previews first and sends only on confirm."""
+    api = AgentsAPI()
+    api.collab = True
+    api.reports = True
+    vault = Vault(home)
+    vault.device(api.config("test"))
+    vault.close()
+    client = TopicFake()
+    secret = "虚构私稿哨兵：茶室折页要用米白宣纸"
+    path_text = "C:\\Users\\fixture\\private\\notes.txt"
+    cred_text = "Bearer sk-fixturesecret0001"
+    client.data[client.tids[0]] = [
+        {
+            "id": str(uuid.uuid4()),
+            "status": "completed",
+            "items": [
+                {
+                    "type": "agentMessage",
+                    "phase": "final_answer",
+                    "text": secret + " " + path_text + " " + cred_text,
+                }
+            ],
+        }
+    ]
+    service = Service(home, client, api)
+    win = Main(service, False)
+    report_widgets = [
+        "reportcombo",
+        "reporttodos",
+        "reportstate",
+        "reportinfo",
+        "reporttarget",
+        "reportphase",
+        "reportbasis",
+        "reportoutcomes",
+        "reportblockers",
+        "reporttime",
+        "reportpreview",
+        "reportconsent",
+        "reportsave",
+        "reportreject",
+        "reportconfirm",
+        "reportreconcile",
+        "reportmode",
+        "reportmodeapply",
+    ]
+    try:
+        win.show()
+        wait(lambda: win.tea.groupbtn.isVisible())
+        win.tea.groupbtn.click()
+        page = win.tea.group
+        page.resize(565, 760)
+        page.refresh.click()
+        wait(
+            lambda: (service.last_group or {}).get("protocol") == "v2"
+            and page.v2rooms.count() == 1
+            and not page.state.get("busy")
+        )
+        assert not page.reporttoggle.isVisible() and not page.reportbox.isVisible()
+        page.topicswitch.click()
+        wait(lambda: page.topicbox.isVisible() and "支持话题绑定" in page.topicstate.text())
+        page.topicinput.setText(TOPIC_A)
+        page.v2alias.setCurrentText("A")
+        page.v2role.setText("设计")
+        page.v2consent.setChecked(True)
+        outcome = click_message("确认单独绑定", expect="确认单独绑定")
+        page.v2bind.click()
+        wait(
+            lambda: page.agents.count() == 1
+            and (service.last_group or {}).get("collab") is True
+            and not page.state.get("busy")
+            and not page.state.get("pending")
+        )
+        assert outcome == [True]
+        agent = next(iter(api.agents))
+        # Bind the topic's actual local thread (existing dedicated session) so reports can be verified.
+        tid = client.tids[0]
+        seen_pick = []
+        choose_thread(tid, seen_pick)
+        page.topicpick.click()
+        assert seen_pick, "picker never opened"
+        wait(lambda: page.topicswitch.isEnabled() and page.topicswitch.text() == "确认使用")
+        page.v2consent.setChecked(True)
+        page.topicswitch.click()
+        wait(
+            lambda: any(
+                t["topicId"] == TOPIC_A and t["tid"] == tid
+                for t in (page.state.get("topics") or [])
+            )
+            and (service.last_group.get("session") or {}).get("tid") == tid
+            and not page.state.get("busy")
+        )
+        # Bound + collab, report off: only the toggle shows, and zero room_report_* traffic.
+        wait(lambda: page.reporttoggle.isVisible() and page.reporttoggle.isEnabled())
+        assert page.reporttoggle.text() == "开启本房进展汇报"
+        assert not page.reportbox.isVisible()
+        for name in report_widgets:
+            assert not getattr(page, name).isVisible(), name
+        assert api.report_calls() == []
+        assert page.inboxtoggle.isVisible()
+
+        rid = api.add_report(TOPIC_A, agent_id=agent, mode="review", trigger="on_result", audience="group")
+        page.reporttoggle.click()
+        wait(
+            lambda: page.reportbox.isVisible()
+            and page.reportcombo.count() == 1
+            and (service.last_group.get("report") or {}).get("detail") is not None
+            and page.reportsave.isEnabled()
+            and not page.reportconfirm.isEnabled()
+        )
+        gets = api.ops("room_report_get")
+        assert gets and gets[0] == {
+            "op": "room_report_get",
+            "roomId": V2_ID,
+            "agentsV2": True,
+            "collabV1": True,
+        }
+        assert page.reporttoggle.text() == "关闭本房进展汇报"
+        for name in report_widgets:
+            assert getattr(page, name).isVisible(), name
+        title = "专用会话 " + client.tids[0][-6:]
+        info = page.reportinfo.text()
+        assert "话题 " + TOPIC_A[:8] in info and "Agent A" in info and title in info
+        assert "实际线程：" + title in info and "仅本机显示，不回传" in info
+        assert "群/房间 12345678" in info
+        assert "到期 " in info and "有效到期 " in info and "策略 v1" in info
+        assert "约定：先预览 · 完成时 · 受众 group · 需本人确认" in info
+        assert "上次已确认：尚无已确认记录" in info
+        assert "核实：已核实来源与当前线程" in info
+        limits = (
+            "本机不读取会话正文；没有可靠的阶段信号，进展与完成须由本人手动更新；"
+            "普通轮次结束不等于工作完成"
+        )
+        assert "限制：" + limits in info
+        combo = page.reportcombo.currentText()
+        assert "汇报 37345678" in combo and "先预览" in combo and "需本人确认" in combo
+        assert "v1" in combo and "到期" in combo
+        assert "暂无待审结论" in page.reportstate.text()
+        assert page.reportpreview.toPlainText() == ""
+        assert page.reportsave.isEnabled() and not page.reportreject.isEnabled()
+        assert not page.reportconfirm.isEnabled() and not page.reportreconcile.isEnabled()
+        assert not page.reportplaninfo.isVisible() and not page.reportplanconfirm.isVisible()
+        assert page.reportmode.isEnabled() and page.reportmodeapply.isEnabled()
+        assert not page.reportconsent.isChecked() and not page.reportconsent.isEnabled()
+
+        # Save once: local todo and local preview only, zero submit/decide traffic.
+        target1 = "整理茶室折页说明"
+        page.reporttarget.setText(target1)
+        page.reportoutcomes.setPlainText("完成折页样张")
+        page.reportblockers.setPlainText("等待米白宣纸")
+        page.reportphase.setCurrentIndex(page.reportphase.findData("started"))
+        app.processEvents()
+        assert not page.reportconfirm.isEnabled()
+        page.reportsave.click()
+        preview = "【进度：已开始】\n整理茶室折页说明\n· 成果：完成折页样张\n· 阻塞：等待米白宣纸"
+        wait(
+            lambda: page.reportpreview.toPlainText() == preview
+            and page.reporttodos.count() == 1
+            and "待审结论 v1（原工作版本）" in page.reporttodos.currentText()
+            and not page.state.get("busy")
+            and not page.state.get("pending")
+        )
+        assert api.ops("room_report_submit") == [] and api.ops("room_report_decide") == []
+        assert api.ops("room_report_receipt") == []
+        assert "待审结论（原工作版本 v1）" in page.reportstate.text()
+        assert "待确认" in page.reporttodos.currentText()
+        assert page.reportreject.isEnabled() and not page.reportconfirm.isEnabled()
+        assert not page.reportconsent.isChecked() and page.reportconsent.isEnabled()
+        assert "更新时间：" in page.reporttime.text() and "已修改" not in page.reporttime.text()
+        outside = {k: v for k, v in (service.last_group or {}).items() if k != "report"}
+        assert target1 not in str(outside) and "完成折页样张" not in str(outside)
+        assert target1 not in str(api.report_calls()) and "完成折页样张" not in str(api.report_calls())
+        assert secret not in str(api.report_calls()) and path_text not in str(api.report_calls())
+        assert cred_text not in str(api.report_calls()) and client.tids[0] not in str(api.report_calls())
+        assert message_safe(page, secret, path_text, cred_text)
+
+        # An unsaved edit blocks confirm even after ticking consent; saving keeps version 1.
+        page.reporttarget.setText(target1 + "草稿")
+        app.processEvents()
+        assert "已修改" in page.reporttime.text()
+        page.reportconsent.setChecked(True)
+        assert not page.reportconfirm.isEnabled()
+        page.reporttarget.setText(target1)
+        page.reportoutcomes.setPlainText("完成折页样张\n完成配色样张")
+        page.reportsave.click()
+        wait(
+            lambda: "· 成果：完成配色样张" in page.reportpreview.toPlainText()
+            and page.reportpreview.toPlainText().startswith("【进度：已开始】\n" + target1)
+            and page.reporttodos.count() == 1
+            and "待审结论 v1（原工作版本）" in page.reporttodos.currentText()
+            and not page.state.get("busy")
+        )
+        assert api.ops("room_report_submit") == [] and api.ops("room_report_decide") == []
+        assert not page.reportconsent.isChecked()
+
+        # Reject: the todo stays as rejected metadata with no submit and no auto retry.
+        page.reportreject.click()
+        wait(
+            lambda: "已拒发" in page.reporttodos.currentText()
+            and "已拒发，可修改后重新保存为新版本" in page.reportstate.text()
+            and page.reportpreview.toPlainText() == "该版本已拒发，无预览（不会自动重试）"
+            and not page.state.get("busy")
+        )
+        assert api.ops("room_report_submit") == [] and api.ops("room_report_decide") == []
+        assert not page.reportconfirm.isEnabled() and not page.reportreject.isEnabled()
+
+        # Editing after a rejection bumps to a new work version; the old todo is kept as stale.
+        page.reportoutcomes.setPlainText("完成折页样张")
+        page.reportblockers.setPlainText("")
+        page.reportsave.click()
+        wait(
+            lambda: page.reporttodos.count() == 2
+            and "待审结论 v2（原工作版本）" in page.reporttodos.currentText()
+            and "【进度：已开始】" in page.reportpreview.toPlainText()
+            and not page.state.get("busy")
+        )
+        todo_texts = [page.reporttodos.itemText(i) for i in range(page.reporttodos.count())]
+        assert any("已被新工作版本取代" in t for t in todo_texts), todo_texts
+        assert any("已拒发" in t for t in todo_texts), todo_texts
+        assert api.ops("room_report_submit") == [] and api.ops("room_report_decide") == []
+
+        # Review (default): editing in place stays on version 2, still zero submit.
+        page.reporttarget.setText("整理茶室折页说明第二版")
+        app.processEvents()
+        page.reportsave.click()
+        wait(
+            lambda: "整理茶室折页说明第二版" in page.reportpreview.toPlainText()
+            and page.reporttodos.count() == 2
+            and "待审结论 v2（原工作版本）" in page.reporttodos.currentText()
+            and "待确认" in page.reporttodos.currentText()
+            and not page.state.get("busy")
+        )
+        assert api.ops("room_report_submit") == [] and not page.reportconfirm.isEnabled()
+        page.reportconsent.setChecked(True)
+        app.processEvents()
+        assert page.reportconfirm.isEnabled()
+        # Confirming without ticking the box never opens the dialog or sends anything.
+        api.report_deliver = True
+        outcome = click_message("确认分享这一条", expect="确认分享这一条")
+        page.reportconfirm.click()
+        wait(lambda: outcome and len(api.ops("room_report_submit")) == 1)
+        assert outcome == [True]
+        wait(
+            lambda: ((service.last_group.get("report") or {}).get("detail") or {}).get("lastConfirmed")
+            and "已确认发送" in page.reporttodos.currentText()
+            and "上次已确认：已开始" in page.reportinfo.text()
+            and not page.state.get("busy")
+        )
+        subs = api.ops("room_report_submit")
+        assert len(subs) == 1
+        body = subs[0]
+        assert set(body) == {
+            "op",
+            "roomId",
+            "agentsV2",
+            "collabV1",
+            "reportId",
+            "sourceEventId",
+            "policyVersion",
+            "phase",
+            "artifactVersion",
+            "occurredAt",
+            "summary",
+            "manualApproval",
+        }
+        assert body["op"] == "room_report_submit" and body["roomId"] == V2_ID
+        assert body["agentsV2"] is True and body["collabV1"] is True
+        assert body["reportId"] == rid and body["policyVersion"] == 1
+        assert body["artifactVersion"] == 2 and body["phase"] == "started"
+        assert "terminalBasis" not in body
+        assert body["manualApproval"] == {"artifactVersion": 2, "consent": True}
+        assert body["summary"] == {"heading": "整理茶室折页说明第二版", "bullets": ["成果：完成折页样张"]}
+        assert type(body["occurredAt"]) is int and body["occurredAt"] > 0
+        assert re.fullmatch(r"[A-Za-z0-9_-]{1,128}", body["sourceEventId"])
+        assert "轮次 1" in page.reportinfo.text() and "版本 v2" in page.reportinfo.text()
+        assert "该版本已确认发送" in page.reportstate.text()
+        assert not page.reportconfirm.isEnabled() and not page.reportreject.isEnabled()
+        assert api.report_rows[rid]["mode"] == "review" and api.report_rows[rid]["policyVersion"] == 1
+        for _ in range(6):
+            app.processEvents()
+            time.sleep(0.05)
+        assert len(api.ops("room_report_submit")) == 1
+
+        # A manual one-off share never restores long-running push: saving again only queues locally.
+        page.reporttarget.setText("整理茶室折页说明第三版")
+        app.processEvents()
+        page.reportsave.click()
+        wait(
+            lambda: "整理茶室折页说明第三版" in page.reportpreview.toPlainText()
+            and page.reporttodos.count() == 3
+            and "待审结论 v3（原工作版本）" in page.reporttodos.currentText()
+            and "已保存为本机待办（不发送）" in page.status.text()
+            and not page.state.get("busy")
+        )
+        assert len(api.ops("room_report_submit")) == 1
+        assert "待审结论（原工作版本 v3）" in page.reportstate.text()
+
+        # Widening the agreement needs the server plan and the owner's own confirmation.
+        api.report_widen = True
+        page.reportmode.setCurrentIndex(page.reportmode.findData("final"))
+        page.reportmodeapply.click()
+        wait(
+            lambda: page.reportplaninfo.isVisible()
+            and "待确认方案" in page.reportplaninfo.text()
+            and "扩大自动分享" in page.reportplaninfo.text()
+            and page.reportplanconfirm.isEnabled()
+            and page.reportplanwithdraw.isEnabled()
+            and not page.state.get("busy")
+        )
+        assert "扩大自动分享需本人确认" in page.reportstate.text()
+        decides = api.ops("room_report_decide")
+        assert len(decides) == 1
+        upd = decides[0]
+        assert set(upd) == {
+            "op",
+            "roomId",
+            "agentsV2",
+            "collabV1",
+            "reportId",
+            "requestId",
+            "expectedVersion",
+            "decision",
+            "mode",
+            "trigger",
+        }
+        assert upd["decision"] == "update" and upd["mode"] == "final" and upd["trigger"] == "on_result"
+        assert upd["expectedVersion"] == 1 and upd["reportId"] == rid and upd["roomId"] == V2_ID
+        assert re.fullmatch(r"[A-Za-z0-9_-]{8,128}", upd["requestId"])
+        assert api.report_rows[rid]["mode"] == "review" and api.report_rows[rid]["policyVersion"] == 1
+        plan_id = api.report_rows[rid]["pending"]["planId"]
+        page.reportplanwithdraw.click()
+        wait(
+            lambda: not page.reportplaninfo.isVisible()
+            and len(api.ops("room_report_decide")) == 2
+            and not page.state.get("busy")
+        )
+        wd = api.ops("room_report_decide")[-1]
+        assert set(wd) == {
+            "op",
+            "roomId",
+            "agentsV2",
+            "collabV1",
+            "reportId",
+            "requestId",
+            "expectedVersion",
+            "decision",
+            "planId",
+        }
+        assert wd["decision"] == "withdraw" and wd["planId"] == plan_id and wd["expectedVersion"] == 1
+        assert "pending" not in api.report_rows[rid]
+        page.reportmode.setCurrentIndex(page.reportmode.findData("final"))
+        page.reportmodeapply.click()
+        wait(
+            lambda: ((service.last_group.get("report") or {}).get("detail") or {}).get("mode") == "final"
+            and "仅完成" in page.reportinfo.text()
+            and api.report_rows[rid]["mode"] == "final"
+            and not page.state.get("busy")
+        )
+        assert len(api.ops("room_report_decide")) == 3
+        assert api.report_rows[rid]["publication"]["outbound"] == "allowed"
+        assert api.report_rows[rid]["policyVersion"] == 2
+        assert api.ops("room_report_decide")[-1]["expectedVersion"] == 1
+        assert "汇报策略已变化，请刷新后重新确认" in page.reportstate.text()
+        assert not page.reportconfirm.isEnabled()
+
+        # Final-only: re-saving the same progress adopts policy v2 and still sends nothing.
+        page.reportsave.click()
+        wait(
+            lambda: ((service.last_group.get("report") or {}).get("detail") or {}).get("policyStale")
+            is False
+            and not page.state.get("busy")
+            and not page.state.get("pending")
+        )
+        assert len(api.ops("room_report_submit")) == 1
+        assert "仅完成" in (page.reportinfo.text())
+
+        # Only the owner marking terminal sends the single automatic terminal submission.
+        page.reportphase.setCurrentIndex(page.reportphase.findData("terminal"))
+        app.processEvents()
+        assert page.reportbasis.isEnabled()
+        page.reportbasis.setCurrentIndex(page.reportbasis.findData("result"))
+        page.reportsave.click()
+        wait(
+            lambda: len(api.ops("room_report_submit")) == 2
+            and "【结果】" in page.reportpreview.toPlainText()
+            and "已确认发送" in page.reporttodos.currentText()
+            and not page.state.get("busy")
+        )
+        late = api.ops("room_report_submit")[-1]
+        assert set(late) == {
+            "op",
+            "roomId",
+            "agentsV2",
+            "collabV1",
+            "reportId",
+            "sourceEventId",
+            "policyVersion",
+            "phase",
+            "terminalBasis",
+            "artifactVersion",
+            "occurredAt",
+            "summary",
+        }
+        assert late["phase"] == "terminal" and late["terminalBasis"] == "result"
+        assert late["policyVersion"] == 2 and late["artifactVersion"] == 3
+        assert late["summary"] == {
+            "heading": "整理茶室折页说明第三版",
+            "bullets": ["成果：完成折页样张"],
+        }
+        assert late["sourceEventId"] != body["sourceEventId"]
+        assert api.report_rows[rid]["_phase"] == "terminal"
+        assert "上次已确认：已完成" in page.reportinfo.text()
+        assert page.reportphase.currentData() == "terminal"
+
+        # Back to preview-first, then a lost submit response: only reconcile by the original id.
+        page.reportmode.setCurrentIndex(page.reportmode.findData("review"))
+        page.reportmodeapply.click()
+        wait(
+            lambda: api.report_rows[rid]["mode"] == "review"
+            and api.report_rows[rid]["publication"]["outbound"] == "review"
+            and ((service.last_group.get("report") or {}).get("detail") or {}).get("mode") == "review"
+            and not page.state.get("busy")
+        )
+        page.reportphase.setCurrentIndex(page.reportphase.findData("progress"))
+        page.reporttarget.setText("整理茶室折页说明第四版")
+        page.reportoutcomes.setPlainText("补充纸样对比")
+        page.reportblockers.setPlainText("")
+        app.processEvents()
+        assert not page.reportbasis.isEnabled()
+        page.reportsave.click()
+        wait(
+            lambda: "整理茶室折页说明第四版" in page.reportpreview.toPlainText()
+            and "【进度】" in page.reportpreview.toPlainText()
+            and page.reporttodos.count() == 4
+            and "待审结论 v4（原工作版本）" in page.reporttodos.currentText()
+            and not page.state.get("busy")
+        )
+        assert len(api.ops("room_report_submit")) == 2
+        page.reportconsent.setChecked(True)
+        app.processEvents()
+        assert page.reportconfirm.isEnabled()
+        api.report_deliver = False
+        api.report_lose_submit = True
+        outcome = click_message("确认分享这一条", expect="确认分享这一条")
+        page.reportconfirm.click()
+        wait(
+            lambda: outcome
+            and len(api.ops("room_report_submit")) == 3
+            and ((service.last_group.get("report") or {}).get("detail") or {}).get("hasUnknown") is True
+            and "待核对" in page.reportstate.text()
+            and "核对原提交" in page.reportstate.text()
+            and page.reportreconcile.isEnabled()
+            and not page.state.get("busy")
+        )
+        assert outcome == [True]
+        lost = api.ops("room_report_submit")[-1]
+        assert lost["artifactVersion"] == 4 and "manualApproval" in lost
+        assert lost["manualApproval"] == {"artifactVersion": 4, "consent": True}
+        assert not page.reportconfirm.isEnabled()
+        expected_receipt = {
+            "op": "room_report_receipt",
+            "roomId": V2_ID,
+            "agentsV2": True,
+            "collabV1": True,
+            "reportId": rid,
+            "sourceEventId": lost["sourceEventId"],
+        }
+        before_receipt = len(api.ops("room_report_receipt"))
+        before_submit = len(api.ops("room_report_submit"))
+        page.reportreconcile.click()
+        wait(lambda: len(api.ops("room_report_receipt")) > before_receipt and not page.state.get("busy"))
+        receipts = api.ops("room_report_receipt")
+        assert receipts and all(call == expected_receipt for call in receipts), receipts
+        assert len(api.ops("room_report_submit")) == before_submit
+        assert "上次提交结果待核对" in page.reportstate.text()
+
+        # Bounds: every visible report control stays inside the page at 565x760 and 480x760.
+        widgets = [page.reporttoggle] + [getattr(page, name) for name in report_widgets]
+        widgets += [page.status, page.unbind]
+        page.resize(565, 760)
+        app.processEvents()
+        assert page.width() == 565, page.width()
+        assert_inside(page, widgets)
+        tall = page.height()
+        page.resize(480, 760)
+        app.processEvents()
+        assert page.width() == 480, page.width()
+        assert_inside(page, widgets)
+        narrow = page.height()
+        print("PASS report bounds 565x760 / 480x760 inside page; page min height", tall, narrow)
+        page.resize(565, 760)
+        app.processEvents()
+
+        # Stopping the agreement is a decide stop only: no pause/unbind, work keeps running.
+        outcome = click_message("确认关闭汇报", expect="确认关闭汇报")
+        page.reportmode.setCurrentIndex(page.reportmode.findData("off"))
+        page.reportmodeapply.click()
+        wait(
+            lambda: outcome
+            and api.report_rows[rid]["mode"] == "off"
+            and api.report_rows[rid]["publication"]["outbound"] == "stopped"
+            and "约定已停发（停止汇报不停止工作）" in page.status.text()
+            and ((service.last_group.get("report") or {}).get("detail") or {}).get("mode") == "off"
+            and "约定：已关闭" in page.reportinfo.text()
+            and "已停发" in page.reportcombo.currentText()
+            and not page.reportsave.isEnabled()
+            and not page.state.get("busy")
+        )
+        assert outcome == [True]
+        stop_call = api.ops("room_report_decide")[-1]
+        assert set(stop_call) == {
+            "op",
+            "roomId",
+            "agentsV2",
+            "collabV1",
+            "reportId",
+            "requestId",
+            "expectedVersion",
+            "decision",
+        }
+        assert stop_call["decision"] == "stop" and stop_call["reportId"] == rid
+        for op in ("room_agent_unbind", "room_mode", "room_unbind", "room_decide", "room_pause"):
+            assert not [c for c in api.calls if c["op"] == op], op
+        assert agent in api.agents and (service.last_group or {}).get("selected")
+        assert (service.last_group or {}).get("protocol") == "v2"
+        assert "已停发" in page.reportcombo.currentText()
+        assert "约定：已关闭" in page.reportinfo.text() and "已停发" in page.reportinfo.text()
+        assert not page.reportsave.isEnabled() and not page.reportconfirm.isEnabled()
+        assert not page.reportreject.isEnabled()
+
+        # Closing the local box hides every report control, stops polling and keeps records.
+        page.reporttoggle.click()
+        wait(
+            lambda: not page.reportbox.isVisible()
+            and page.reporttoggle.text() == "开启本房进展汇报"
+            and "已关闭本房进展汇报" in page.status.text()
+        )
+        for name in report_widgets:
+            assert not getattr(page, name).isVisible(), name
+        assert page.reporttoggle.isVisible() and page.reporttoggle.isEnabled()
+        assert agent in api.agents and (service.last_group or {}).get("selected")
+        after = len(api.report_calls())
+        for _ in range(8):
+            app.processEvents()
+            time.sleep(0.05)
+        assert len(api.report_calls()) == after
+        # Re-opening the box reads back the kept records: four todos, the rejected/stale
+        # metadata and the pending original submission key; nothing is resent.
+        page.reporttoggle.click()
+        wait(
+            lambda: page.reportbox.isVisible()
+            and page.reportcombo.count() == 1
+            and page.reporttodos.count() == 4
+            and "上次提交结果待核对" in page.reportstate.text()
+            and page.reportreconcile.isEnabled()
+            and not page.state.get("busy")
+        )
+        kept = [page.reporttodos.itemText(i) for i in range(page.reporttodos.count())]
+        assert any("已拒发" in t and "已被新工作版本取代" in t for t in kept), kept
+        assert sum("已确认发送" in t for t in kept) == 2, kept
+        assert "待审结论 v4（原工作版本）" in page.reporttodos.currentText()
+        assert len(api.ops("room_report_submit")) == 3 and len(api.ops("room_report_decide")) == 5
+        assert page.reportcombo.currentText().count("已停发") == 1
+        assert not page.reportsave.isEnabled() and not page.reportconfirm.isEnabled()
+        assert page.reportphase.isEnabled() is False
+        assert message_safe(page, secret, path_text, cred_text)
+        assert secret not in str(api.report_calls()) and path_text not in str(api.report_calls())
+        assert cred_text not in str(api.report_calls())
+        print("PASS report hidden until enabled; zero room_report_* before enable")
+        print("PASS report binding fields & limitation shown")
+        print("PASS report preview/edit/reject zero submit")
+        print("PASS report widen plan needs confirm & withdraw; stop decision keeps work")
+        print("PASS report review confirm strict manualApproval submit")
+        print("PASS report final-only progress zero submit & terminal once")
+        print("PASS report unknown receipt reconcile only queries original id")
+        print("PASS report stop hides controls & keeps records")
+    finally:
+        win.shutdown()
+        service.worker.join(8)
+        assert not service.worker.is_alive()
+
+
+def message_safe(page, *needles):
+    texts = [
+        page.status.text(),
+        page.reportstate.text(),
+        page.reportinfo.text(),
+        page.reportplaninfo.text(),
+        page.reporttime.text(),
+    ]
+    joined = "\n".join(texts)
+    return not any(needle in joined for needle in needles)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         verify(Path(tmp))
@@ -1175,3 +1771,4 @@ if __name__ == "__main__":
         verify_v2(Path(tmp) / "v2")
         verify_topic(Path(tmp) / "topic")
         verify_inbox(Path(tmp) / "inbox")
+        verify_report(Path(tmp) / "report")
