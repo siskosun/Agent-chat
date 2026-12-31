@@ -3,6 +3,7 @@
 import secrets
 import sqlite3
 import time
+from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 from functools import wraps
@@ -21,6 +22,16 @@ class Status(Enum):
     FAILED = "failed"
     OFFLINE = "offline"
     ERROR = "error"
+
+
+class Reason(Enum):
+    BUSY = "busy"
+    ANCHOR = "anchor"
+    INPUT = "input"
+    AUTH = "auth"
+    SAFETY = "safety"
+    TIMEOUT = "timeout"
+    UNKNOWN = "unknown"
 
 
 @dataclass(frozen=True)
@@ -106,19 +117,19 @@ def _observe(pending, turns, discarded):
     """Update only from the unique successor of the trusted, completed turn."""
     turn = turns[0]
     if turn["id"] == pending["anchor"]:
-        check(turn["status"] == "completed" and "observed" not in pending, "会话历史变化")
+        check(turn["status"] == "completed" and "observed" not in pending, Reason.ANCHOR)
         return Status.WAITING
     check(
         len(turns) > 1 and turns[1]["id"] == pending["anchor"] and turns[1]["status"] == "completed",
-        "会话历史变化",
+        Reason.ANCHOR,
     )
-    check(pending.setdefault("observed", turn["id"]) == turn["id"], "会话轮次变化")
+    check(pending.setdefault("observed", turn["id"]) == turn["id"], Reason.ANCHOR)
     if turn["status"] in ("failed", "interrupted"):
         return Status.FAILED
     # A running turn can briefly be visible before its user item.
     running = turn["status"] == "inProgress"
     if not running or any(item["type"] == "userMessage" for item in turn["items"]):
-        check(input_text(turn) == pending["prompt"], "输入不符")
+        check(input_text(turn) == pending["prompt"], Reason.INPUT)
     if running:
         if discarded:
             # No text can leave this turn. Still wait for its exact, completed successor.
@@ -149,6 +160,8 @@ class GroupTurn:
 
     def __init__(self, store, client, clock=time.time):
         self.store, self.client, self.now = store, client, clock
+        # In-memory order only. Never retain exceptions, content or identifiers.
+        self.reasons = deque(maxlen=32)
 
     def _load(self, key, material, anchor=None):
         row = self.store.group_state("job", key["jobId"])
@@ -260,7 +273,8 @@ class GroupTurn:
                 row
                 and row["key"]["tid"] == tid
                 and "draft" not in row
-                and self._result(row) in (Status.DISCARDED, Status.BLOCKED, Status.PAUSED, Status.FAILED),
+                and self._result(row)
+                in (Status.DISCARDED, Status.BLOCKED, Status.PAUSED, Status.FAILED),
                 "仅可核对已废弃、拦截、失败或超时的任务",
             )
         else:
@@ -297,12 +311,14 @@ class GroupTurn:
                 else:
                     check(turns, "会话不可用")
                     result = _observe(live, turns, discarded)
-            except (Problem, KeyError, TypeError, AttributeError, IndexError):
+            except (Problem, KeyError, TypeError, AttributeError, IndexError) as exc:
+                reason = exc.args[0] if exc.args else None
+                self.reasons.append(reason if isinstance(reason, Reason) else Reason.SAFETY)
                 result = Status.BLOCKED
 
             # Desktop snapshots may transiently mark an active queued turn interrupted.
             # Only the same observed successor can later pass full draft validation.
-            if not discarded and result == Status.FAILED:
+            if result == Status.FAILED and (not discarded or state == Status.WAITING):
                 first = live.setdefault("failure_seen", self.now())
                 if self.now() - first < 60:
                     result = Status.WAITING
