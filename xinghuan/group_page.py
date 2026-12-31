@@ -15,6 +15,21 @@ def _until(ms):
     return time.strftime("%m-%d %H:%M", time.localtime(ms / 1000))
 
 
+AVAIL_TEXT = {
+    "online": "设备在线",
+    "offline": "本机已离线",
+    "rechecking": "重连待核对",
+    "revoked": "授权已撤销",
+    None: "可用性未知",
+}
+
+
+def _topic_short(a):
+    """First 8 characters of a topic UUID for local display only; never sent anywhere."""
+    ids = a.get("topicIds") or []
+    return ids[0][:8] if a.get("collab") and ids and isinstance(ids[0], str) else ""
+
+
 def _flags(a):
     flags = []
     if a.get("pending"):
@@ -30,11 +45,15 @@ def _flags(a):
     else:
         flags.append("其他设备或未绑定")
     flags.append("房间暂停" if a.get("roomState") == "paused" else "房间进行中")
+    if a.get("collab"):
+        flags.append(AVAIL_TEXT.get(a.get("availability"), AVAIL_TEXT[None]))
     return " · ".join(flags)
 
 
 def _agent_line(a):
-    return f"{a['label']} · {a['alias']} · {a['roleText'] or '未填职责'} · {_until(a['expiresAtMs'])} 到期 · {_flags(a)}"
+    short = _topic_short(a)
+    topic = f" · 话题 {short}" if short else ""
+    return f"{a['label']} · {a['alias']} · {a['roleText'] or '未填职责'} · {_until(a['expiresAtMs'])} 到期{topic} · {_flags(a)}"
 
 
 class GroupPage(QDialog):
@@ -103,6 +122,30 @@ class GroupPage(QDialog):
         self.v2consent = QCheckBox("我确认使用低权限专用会话，允许在此群公开回复")
         self.v2auto = QCheckBox("仅本房本次自动讨论，跳过入队确认和回群预览")
         self.v2bind = btn("绑定 Agent", self.bind_agent, "primary")
+        # B04 per-topic controls; shown only for topic (collabV1) rooms and bindings.
+        self.topicbox = QWidget()
+        topic_line = row(self.topicbox)
+        self.topiccombo = QComboBox()
+        self.topiccombo.setMinimumHeight(34)
+        self.topiccombo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.topiccombo.setMinimumContentsLength(10)
+        self.topicinput = QLineEdit()
+        self.topicinput.setPlaceholderText("粘贴话题编号（可从房间网页复制）")
+        self.topicinput.setMinimumHeight(36)
+        topic_line.addWidget(self.topiccombo, 2)
+        topic_line.addWidget(self.topicinput, 3)
+        layout.addWidget(self.topicbox)
+        self.topicstate = label("", 13, GRAY, 500, True)
+        layout.addWidget(self.topicstate)
+        topic_actions = row()
+        self.topicpick = btn("选择已有会话", self.choose_topic_thread, "link")
+        self.topicnew = btn("我已新建并完成一次回复", self.watch_new)
+        self.topicswitch = btn("使用所选会话", self.topic_action, "primary")
+        topic_actions.addWidget(self.topicpick)
+        topic_actions.addWidget(self.topicnew)
+        topic_actions.addStretch()
+        topic_actions.addWidget(self.topicswitch)
+        layout.addLayout(topic_actions)
         self.status = label("", 14, GRAY, 500, True)
         self.events = QPlainTextEdit()
         self.events.setReadOnly(True)
@@ -136,11 +179,15 @@ class GroupPage(QDialog):
         self.rooms.currentIndexChanged.connect(self.clear_choice)
         self.agents.currentIndexChanged.connect(self.pick_agent)
         self.v2rooms.currentIndexChanged.connect(self.v2_room_changed)
+        self.topiccombo.currentIndexChanged.connect(self.topic_choice_changed)
         self.previous = None
         self.v2previous = None
         self.v2rooms_sig = None
         self.v2agents_sig = None
         self.v2tid = None
+        self.topictid = None
+        self.topictitle = ""
+        self.topiccombo_sig = None
         self.filling = False
         self.clear_choice()
         self.render(service.last_group or {})
@@ -169,6 +216,11 @@ class GroupPage(QDialog):
             self.v2consent.setChecked(False)
         picker.deleteLater()
 
+    def topic_choice_changed(self, index):
+        if self.filling or (self.state or {}).get("protocol") != "v2":
+            return
+        self.render_v2(self.state)
+
     def ask(self, op, **fields):
         def done(_, error):
             if error:
@@ -192,18 +244,51 @@ class GroupPage(QDialog):
         except Problem as exc:
             self.status.setText(str(exc))
             return
-        if not room or not alias or not self.v2tid or not self.v2consent.isChecked():
+        collab = bool(room and room.get("roomId") in (self.state.get("collabRooms") or []))
+        topic_id = (self.topicinput.text() or "").strip()
+        if not room or not alias or not self.v2consent.isChecked():
             self.status.setText("请选择房间、别名、专用会话并确认授权")
             return
-        if not confirm(
-            self,
-            "新绑定单独确认",
-            f"将在房间 {room['label']} 以别名 {alias} 新增一条独立绑定。\n\n"
-            f"职责：{role or '未填写'}（只作讨论背景，不代表任何权限）\n"
-            f"专用会话：{self.v2pick.text()}\n\n"
-            "每条专用会话只绑定这一个 Agent；该绑定独立轮询、独立回传、独立解绑，不影响本机其他绑定。",
-            "确认单独绑定",
-        ):
+        if collab:
+            if not topic_id:
+                self.status.setText("请粘贴话题编号")
+                return
+        elif not self.v2tid:
+            self.status.setText("请选择房间、别名、专用会话并确认授权")
+            return
+        existing = next(
+            (
+                a
+                for a in (self.state.get("agents") or [])
+                if a.get("roomId") == room.get("roomId")
+                and a.get("alias") == alias
+                and a.get("collab")
+                and not a.get("pending")
+            ),
+            None,
+        )
+        if collab and existing:
+            body = (
+                f"将为房间 {room['label']} 的别名 {alias} 追加话题关联。\n\n"
+                f"话题短码：{topic_id[:8]}（仅本机显示，完整编号不外发）\n\n"
+                "设备不在线或话题不可用时不会更改本地记录。"
+            )
+        elif collab:
+            body = (
+                f"将在房间 {room['label']} 以别名 {alias} 新增按话题关联的绑定。\n\n"
+                f"职责：{role or '未填写'}（只作讨论背景，不代表任何权限）\n"
+                f"话题短码：{topic_id[:8]}（完整编号只作为不透明引用发送给星环茶室）\n"
+                f"专用会话：{self.v2pick.text() or '尚未选择，稍后在 Codex 新建并确认使用'}\n\n"
+                "每个话题只对应本人和本设备的一条本机会话记录；绑定独立轮询、独立回传、独立解绑。"
+            )
+        else:
+            body = (
+                f"将在房间 {room['label']} 以别名 {alias} 新增一条独立绑定。\n\n"
+                f"职责：{role or '未填写'}（只作讨论背景，不代表任何权限）\n"
+                f"专用会话：{self.v2pick.text()}\n\n"
+                "每条专用会话只绑定这一个 Agent；该绑定独立轮询、独立回传、独立解绑，不影响本机其他绑定。"
+            )
+        if not confirm(self, "新绑定单独确认", body, "确认单独绑定"):
             return
         auto = self.v2auto.isChecked()
         if auto and not confirm(
@@ -224,7 +309,23 @@ class GroupPage(QDialog):
             self.v2consent.setChecked(False)
             self.v2auto.setChecked(False)
             self.v2role.clear()
+            self.topictid = None
+            self.topictitle = ""
+            self.topicinput.clear()
 
+        if collab:
+            self.service.ask(
+                "group_topic_bind",
+                done,
+                tid=None if existing else self.v2tid,
+                room=room,
+                alias=alias,
+                roleText=role,
+                consent=True,
+                auto=auto,
+                topicId=topic_id,
+            )
+            return
         self.service.ask(
             "group_bind",
             done,
@@ -235,6 +336,57 @@ class GroupPage(QDialog):
             consent=True,
             auto=auto,
         )
+
+    def choose_topic_thread(self):
+        side = self.v2alias.currentText() or "A"
+        picker = Picker(self, self.service, side)
+        if picker.exec() == QDialog.Accepted:
+            self.topictid = picker.result_row["id"]
+            self.topictitle = picker.result_row["title"][:40]
+            self.v2consent.setChecked(False)
+        picker.deleteLater()
+
+    def watch_new(self):
+        state = self.state or {}
+        if not state.get("agentId"):
+            return
+        self.ask("topic_watch", agentId=state.get("agentId"), on=True, reset=True)
+
+    def _default_topic(self):
+        state = self.state or {}
+        recorded = {t["topicId"] for t in (state.get("topics") or [])}
+        for topic_id in state.get("topicIds") or []:
+            if topic_id not in recorded:
+                return topic_id
+        ids = state.get("topicIds") or []
+        return ids[0] if ids else None
+
+    def _topic_choice(self):
+        item = self.topiccombo.currentData() if self.topiccombo.count() else None
+        item = item if isinstance(item, dict) else {}
+        kind = item.get("kind") or ""
+        topic_id = item.get("topicId") or self._default_topic()
+        tid = item.get("tid") if kind in ("new", "record") else None
+        return topic_id, self.topictid or tid, kind
+
+    def topic_action(self):
+        state = self.state or {}
+        bound = bool(state.get("selected") and state.get("label"))
+        if not bound:
+            room = self.v2rooms.currentData() or {}
+            self.ask("topic_probe", roomId=room.get("roomId"))
+            return
+        topic_id, tid, kind = self._topic_choice()
+        if kind == "candidate":
+            self.ask("topic_use", agentId=state.get("agentId"), jobId=state.get("jid"), topicId=topic_id)
+            return
+        if not topic_id or not tid:
+            self.status.setText("请选择话题和本机会话")
+            return
+        if not self.v2consent.isChecked():
+            self.status.setText("请重新确认授权")
+            return
+        self.ask("topic_use", agentId=state.get("agentId"), topicId=topic_id, tid=tid, consent=True)
 
     def unbind_binding(self):
         state = self.state
@@ -326,7 +478,7 @@ class GroupPage(QDialog):
         used = {
             a.get("alias")
             for a in state.get("agents", [])
-            if a.get("roomId") == room.get("roomId")
+            if a.get("roomId") == room.get("roomId") and not a.get("collab")
         }
         free = [x for x in "ABCDEF" if x not in used]
         current = self.v2alias.currentText()
@@ -336,6 +488,169 @@ class GroupPage(QDialog):
         if current in free:
             self.v2alias.setCurrentText(current)
 
+    @staticmethod
+    def _session_suffix(state):
+        if not state.get("collab"):
+            return ""
+        session = state.get("session") or {}
+        if not session.get("tid"):
+            return " · 实际会话：未选定"
+        title = (session.get("title") or "").strip()
+        return f" · 实际会话：{title or '未命名会话'}"
+
+    def _topic_entries(self, state):
+        topic = state.get("topic") or {}
+        entries = []
+        if topic.get("status") == "ambiguous":
+            for c in topic.get("candidates") or []:
+                entries.append(
+                    (
+                        f"候选话题 {c['short']} · {c.get('title') or '未命名会话'}",
+                        {"kind": "candidate", "topicId": c["topicId"], "tid": c["tid"]},
+                    )
+                )
+            return entries
+        for t in state.get("topics") or []:
+            entries.append(
+                (
+                    f"话题 {t['short']} · {t.get('title') or '已选会话'}",
+                    {"kind": "record", "topicId": t["topicId"], "tid": t["tid"]},
+                )
+            )
+        for topic_id in state.get("topicIds") or []:
+            if not any(e[1]["topicId"] == topic_id for e in entries):
+                entries.append(
+                    (
+                        f"话题 {topic_id[:8]} · 尚未选择会话",
+                        {"kind": "topic", "topicId": topic_id},
+                    )
+                )
+        watch = state.get("watch") or {}
+        if watch.get("active"):
+            recorded_tids = {t["tid"] for t in state.get("topics") or []}
+            for s in watch.get("seen") or []:
+                if s["tid"] in recorded_tids:
+                    continue
+                entries.append(
+                    (
+                        f"检测到的新会话 · {s.get('title') or s['tid'][-6:]}",
+                        {"kind": "new", "tid": s["tid"], "title": s.get("title") or ""},
+                    )
+                )
+        return entries
+
+    def _topic_text(self, state):
+        topic = state.get("topic") or {}
+        status = topic.get("status")
+        session = state.get("session") or {}
+        watch = state.get("watch") or {}
+        parts = []
+        if state.get("gated"):
+            parts.append(state.get("gateMessage") or "已停止新生成，请求已保留")
+        if status == "ambiguous":
+            names = "、".join(
+                f"话题 {c['short']} · {c.get('title') or '未命名会话'}"
+                for c in (topic.get("candidates") or [])
+            )
+            parts.append("本 Agent 关联多个话题会话，请选择本次使用哪一个（不会自动挑最近会话）：" + names)
+        elif status == "none" or not session.get("tid"):
+            parts.append(
+                "该话题尚无本机会话：① 打开 Codex 桌面端并登录 ② 新建会话 "
+                "③ 发送一句虚构短消息并等一次回复，再点「我已新建并完成一次回复」。"
+            )
+        else:
+            parts.append("实际会话：" + (session.get("title") or "未命名会话"))
+            parts.append("选择已有会话：该会话有本地历史，本提示不保证 Codex 忽略历史；只有本轮 JSON 材料是本轮要求。")
+        if watch.get("active"):
+            recorded_tids = {t["tid"] for t in state.get("topics") or []}
+            fresh = [s for s in watch.get("seen") or [] if s["tid"] not in recorded_tids]
+            if fresh:
+                parts.append(
+                    "检测到新会话："
+                    + "、".join(s.get("title") or s["tid"][-6:] for s in fresh)
+                    + "（请选择后点「确认使用」，不会自动绑定）"
+                )
+            elif not recorded_tids or status == "none" or not session.get("tid"):
+                parts.append("正在等待新的 Codex 会话出现…")
+        return "\n".join(parts)
+
+    def _render_topic(self, state, bound, collab, busy, rows):
+        room_id = state.get("roomId") if bound else (self.v2rooms.currentData() or {}).get("roomId")
+        probed = room_id in (state.get("collabRooms") or [])
+        if not bound:
+            for w in (self.topicpick, self.topicnew, self.topiccombo):
+                w.setVisible(False)
+            self.topicbox.setVisible(probed)
+            self.topicstate.setVisible(True)
+            self.topicswitch.setVisible(True)
+            self.topicswitch.setText("检测话题支持")
+            self.topicswitch.setEnabled(not busy and bool(rows) and not state.get("pending"))
+            self.topicstate.setText(
+                "该房间支持话题绑定：请粘贴话题编号、选择本机会话（或绑定后在 Codex 新建），勾选授权后绑定。"
+                if probed
+                else "若房间支持话题绑定，请先点「检测话题支持」；普通绑定不受影响。"
+            )
+            return
+        for w in (self.topicbox, self.topicstate, self.topicpick, self.topicnew, self.topicswitch, self.topiccombo):
+            w.setVisible(collab)
+        if not collab:
+            return
+        self.topicinput.setEnabled(not busy)
+        entries = self._topic_entries(state)
+        sig = (state.get("selected"), tuple((text, str(data)) for text, data in entries))
+        if sig != self.topiccombo_sig:
+            self.topiccombo_sig = sig
+            keep = self.topiccombo.currentData()
+            self.filling = True
+            try:
+                self.topiccombo.clear()
+                for text, data in entries:
+                    self.topiccombo.addItem(text, data)
+                    self.topiccombo.setItemData(
+                        self.topiccombo.count() - 1, text, Qt.ItemDataRole.ToolTipRole
+                    )
+                idx = -1
+                if isinstance(keep, dict):
+                    for i in range(self.topiccombo.count()):
+                        d = self.topiccombo.itemData(i)
+                        if (
+                            d.get("kind") == keep.get("kind")
+                            and d.get("tid") == keep.get("tid")
+                            and d.get("topicId") == keep.get("topicId")
+                        ):
+                            idx = i
+                            break
+                if idx < 0 and entries:
+                    idx = 0
+                    if (state.get("topic") or {}).get("status") != "ambiguous":
+                        for i, (_, d) in enumerate(entries):
+                            if d.get("kind") == "new":
+                                idx = i
+                                break
+                if idx >= 0:
+                    self.topiccombo.setCurrentIndex(idx)
+            finally:
+                self.filling = False
+        self.topiccombo.setEnabled(not busy and self.topiccombo.count() > 0)
+        item = self.topiccombo.currentData() if self.topiccombo.count() else None
+        item = item if isinstance(item, dict) else {}
+        kind = item.get("kind") or ""
+        topic_status = (state.get("topic") or {}).get("status")
+        gated = bool(state.get("gated"))
+        blocked = busy or state.get("stopping") or state.get("halted")
+        self.topicpick.setEnabled(not blocked and not gated)
+        self.topicnew.setEnabled(not blocked and not gated)
+        if topic_status == "ambiguous":
+            self.topicswitch.setText("使用所选话题")
+            self.topicswitch.setEnabled(not busy and kind == "candidate" and not state.get("stopping"))
+        elif kind == "new" or kind == "record" or self.topictid:
+            self.topicswitch.setText("确认使用")
+            self.topicswitch.setEnabled(not blocked and not gated)
+        else:
+            self.topicswitch.setText("使用所选会话")
+            self.topicswitch.setEnabled(False)
+        self.topicstate.setText(self._topic_text(state))
+
     def render_v2(self, state):
         items = state.get("agents", [])
         rows = state.get("rooms", [])
@@ -343,6 +658,12 @@ class GroupPage(QDialog):
         selected = state.get("selected")
         bound = bool(selected and state.get("label"))
         stopping = bool(state.get("stopping"))
+        collab = bool(state.get("collab"))
+        gated = bool(state.get("gated"))
+        topic = state.get("topic") or {}
+        topic_status = topic.get("status")
+        session = state.get("session") or {}
+        needs = collab and (topic_status in ("none", "ambiguous") or not session.get("tid"))
         self.filling = True
         try:
             rooms_sig = [(r["roomId"], r["label"], r["state"], r["expiresAtMs"]) for r in rows]
@@ -356,7 +677,9 @@ class GroupPage(QDialog):
                         f" · {_until(r['expiresAtMs'])} 到期"
                     )
                     self.v2rooms.addItem(text, dict(r))
-                    self.v2rooms.setItemData(self.v2rooms.count() - 1, text, Qt.ItemDataRole.ToolTipRole)
+                    self.v2rooms.setItemData(
+                        self.v2rooms.count() - 1, text, Qt.ItemDataRole.ToolTipRole
+                    )
                 if keep:
                     index = next((i for i, r in enumerate(rows) if r["roomId"] == keep), -1)
                     if index >= 0:
@@ -377,6 +700,8 @@ class GroupPage(QDialog):
                     a["state"],
                     a["mode"],
                     a["storedMode"],
+                    a.get("collab"),
+                    a.get("availability"),
                 )
                 for a in items
             ]
@@ -386,7 +711,9 @@ class GroupPage(QDialog):
                 for a in items:
                     text = _agent_line(a)
                     self.agents.addItem(text, a["key"])
-                    self.agents.setItemData(self.agents.count() - 1, text, Qt.ItemDataRole.ToolTipRole)
+                    self.agents.setItemData(
+                        self.agents.count() - 1, text, Qt.ItemDataRole.ToolTipRole
+                    )
             index = self.agents.findData(selected) if selected else -1
             if index >= 0 and index != self.agents.currentIndex():
                 self.agents.setCurrentIndex(index)
@@ -424,35 +751,47 @@ class GroupPage(QDialog):
 
         summary = next((a for a in items if a["key"] == selected), {})
         auto = bool(state.get("auto")) or state.get("mode") == "auto"
-        self.modebar.setVisible(bound)
+        self.modebar.setVisible(bound and not needs)
         if bound:
             self.modeinfo.setText(
                 f"当前模式：{'自动讨论' if auto else '逐条确认'}"
                 f" · 绑定：{state.get('label') or ''} · {state.get('alias') or ''}"
+                + self._session_suffix(state)
             )
             flags = _flags(summary)
             if summary.get("storedMode") == "auto" and not auto:
                 flags += " · 曾设为自动讨论，重启后按逐条确认"
-            self.bindinginfo.setText(
-                f"职责：{state.get('roleText') or '未填职责'}\n{flags} · {_until(summary.get('expiresAtMs') or 0)} 到期"
+            info = (
+                f"职责：{state.get('roleText') or '未填职责'}\n{flags} · "
+                f"{_until(summary.get('expiresAtMs') or 0)} 到期"
             )
+            if collab:
+                short = "、".join(t[:8] for t in (state.get("topicIds") or [])) or "未关联"
+                info += (
+                    f" · 话题：{short} · 设备："
+                    f"{AVAIL_TEXT.get(state.get('availability'), AVAIL_TEXT[None])}"
+                )
+            self.bindinginfo.setText(info)
         else:
             self.bindinginfo.setText("尚未绑定 Agent。请选择房间、别名和专用会话后单独确认绑定。")
         self.modebtn.setText("切回逐条确认" if auto else "切换为自动讨论")
         self.modebtn.setEnabled(
             bound
+            and not needs
             and not busy
             and not stopping
             and not state.get("switching")
             and not state.get("halted")
             and not state.get("pending")
+            and not gated
         )
         self.unbind.setText("解绑当前")
+        self.unbind.setVisible(bound)
         self.unbind.setEnabled(bound and not stopping)
 
         phase = state.get("phase")
         self.jid = state.get("jid")
-        preview = phase == "preview"
+        preview = phase == "preview" and bound and not needs
         key = (selected, self.jid, phase, state.get("roomId")) if bound else (None,)
         if key != getattr(self, "key", None):
             self.key = key
@@ -463,19 +802,24 @@ class GroupPage(QDialog):
                     for e in (state.get("events", []) if bound else [])
                 )
             )
+        self.events.setVisible(bound and not needs)
         self.editor.setVisible(preview)
         self.editor.setReadOnly(busy)
         self.accept.setText("确认公开发送" if preview else "确认入队")
         ready = (
             bound
+            and not needs
             and not busy
             and phase in ("confirm", "preview")
             and not stopping
             and not state.get("halted")
             and not state.get("pending")
+            and not gated
         )
         for w in (self.accept, self.cancel):
+            w.setVisible(bound and not needs)
             w.setEnabled(ready)
+        self._render_topic(state, bound, collab, busy, rows)
         mode = "自动讨论" if state.get("auto") else "逐条确认"
         prefix = f"{state['label']} · {state['alias']} · {mode}  " if bound else ""
         message = {
@@ -484,7 +828,7 @@ class GroupPage(QDialog):
             "confirm": "请确认入队",
             "preview": "请核对公开回复",
         }.get(phase, "等待群内点名" if bound else "请刷新房间")
-        self.status.setText(prefix + (state.get("message") or message))
+        self.status.setText(prefix + (state.get("message") or message) + self._session_suffix(state))
 
     def render(self, state):
         self.state = state
@@ -500,8 +844,15 @@ class GroupPage(QDialog):
             self.v2consent,
             self.v2auto,
             self.v2bind,
+            self.topicbox,
+            self.topicstate,
+            self.topicpick,
+            self.topicnew,
+            self.topicswitch,
         ):
             w.setVisible(False)
+        for w in (self.events, self.accept, self.cancel, self.unbind):
+            w.setVisible(True)
         self.unbind.setText("解绑")
         rows = state.get("rooms", [])
         if self.previous != rows:
