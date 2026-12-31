@@ -5,8 +5,9 @@ import pytest
 
 from xinghuan.common import Offline, Problem
 from xinghuan.core import WAIT_LIMIT, Engine
-from xinghuan.group_client import GroupClient
+from xinghuan.group_client import GroupClient, reserved
 from xinghuan.group_turn import Reason
+from xinghuan.service import Service
 from xinghuan.tea import Disconnected, Tea
 from xinghuan.vault import Vault
 
@@ -148,6 +149,7 @@ def test_review(group):
     assert e.a not in str(e.api.calls)
     assert all(
         c.keys() <= {"op", "roomId", "revision", "jobId", "slot", "consent", "mode", "text", "status"}
+        or c == {"op": "room_list", "agentsV2": True}  # one-time protocol probe; V1 calls stay V1
         for c in e.api.calls
     )
 
@@ -1268,3 +1270,1565 @@ def test_dual_device_switch_stays_isolated(group):
     assert len(a_fake.sent) == 1 and not b_fake.sent
     assert house.jobs["device-b"]["jobId"] == "b-question"
     assert b.view()["phase"] == "confirm"
+
+
+# ---------------------------------------------------------------------------
+# agentsV2 (multi-binding) client tests
+# ---------------------------------------------------------------------------
+
+import json
+import time
+import uuid
+from pathlib import Path
+
+from conftest import Fake
+
+V2_ID = "12345678-1234-4123-a123-123456789abc"
+V2_FIXTURE = Path(__file__).with_name("fixtures") / "room-agents.json"
+
+
+class FixtureAPI:
+    """Scripted server that accepts only the exact agentsV2 requests from tests/fixtures/room-agents.json."""
+
+    site = "fixture"
+
+    def __init__(self):
+        self.pairs = {p["request"]["op"]: p for p in json.loads(V2_FIXTURE.read_text(encoding="utf-8"))}
+        self.requests = []
+        self.bodies = []
+        self.results = 0
+
+    def config(self, secret="test"):
+        return {"site": self.site, "secret": secret, "uid": "owner", "id": "device", "pub": "pub"}
+
+    def post(self, path, secret, body):
+        self.requests.append(deepcopy(body))
+        if body["op"] == "me":
+            return {"user": "owner", "id": "device", "pub": "pub", "name": "测试"}
+        if body["op"] == "inbox":
+            return {"invitations": []}
+        pair = self.pairs[body["op"]]
+        assert body == pair["request"], body
+        self.bodies.append(body)
+        response = deepcopy(pair["response"])
+        if body["op"] == "room_agent_poll" and self.results:
+            response["job"] = None
+        if body["op"] == "room_result":
+            self.results += 1
+        return response
+
+
+def test_v2_fixture_roundtrip_matches_every_server_pair(env):
+    api = env.api = FixtureAPI()
+    tea = env.e.tea = Tea(env.e.store, api, env.clock)
+    tea.save(api.config())
+    tea.sync()
+    g = env.g = GroupClient(env.e, env.clock, immediate)
+    room = api.pairs["room_list"]["response"]["rooms"][0]
+    agent = api.pairs["room_agent_bind"]["response"]["agentId"]
+    job = api.pairs["room_agent_poll"]["response"]["job"]
+    g.command("refresh")
+    for _ in range(6):
+        g.tick()
+        if g.protocol == "v2" and g.v2.server and not g.v2.queue and not g.v2.pending:
+            break
+    assert g.protocol == "v2" and g.v2.rooms == [room] and [a["agentId"] for a in g.v2.server[room["roomId"]]] == [agent]
+    # Bind: room_list(discover) -> room_agent_bind -> room_agents list is reapplied by refresh.
+    g.command("bind", room=room, alias="C", roleText="评审", tid=env.a, consent=True)
+    for _ in range(3):
+        g.tick()
+    assert list(g.v2.bindings) == [f"{room['roomId']}/{agent}"]
+    assert not g.v2.busy() and g.view()["alias"] == "C" and g.view()["roleText"] == "评审"
+    # Poll claims the fixture job, accept runs the local model, the preview holds the draft.
+    for _ in range(4):
+        g.tick()
+        if g.view().get("phase") == "confirm":
+            break
+    assert g.view().get("phase") == "confirm" and g.view()["jid"] == job["jobId"]
+    assert g.view()["events"] == job["events"]
+    g.command("accept", jid=job["jobId"], agentId=agent)
+    for _ in range(4):
+        g.tick()
+        if g.view().get("phase") == "preview":
+            break
+    assert g.view().get("phase") == "preview" and env.c.sent and env.c.sent[0][0] == env.a
+    # Confirm the fixture reply text; the client submits exactly the fixture room_result body.
+    g.command("accept", jid=job["jobId"], text="已核对", agentId=agent)
+    for _ in range(4):
+        g.tick()
+        if api.results == 1 and not g.v2.busy():
+            break
+    assert api.results == 1 and g.v2.bindings[f"{room['roomId']}/{agent}"].get("phase") is None
+    assert api.pairs["room_result"]["request"]["text"] == "已核对"
+    # Unbind sends exactly the fixture room_agent_unbind body and removes only this binding.
+    g.command("unbind", agentId=agent)
+    for _ in range(3):
+        g.tick()
+    assert not g.v2.bindings and api.requests[-1] == api.pairs["room_agent_unbind"]["request"]
+    seen = [b["op"] for b in api.bodies]
+    for op in ("room_list", "room_agent_bind", "room_agents", "room_agent_poll", "room_result", "room_agent_unbind"):
+        assert op in seen, op
+    # Every wire body was byte-for-byte one of the six fixture requests: no V1 keys, no extras.
+    assert all(b in [p["request"] for p in api.pairs.values()] for b in api.bodies)
+    assert all("slot" not in b and "tid" not in b for b in api.bodies)
+
+
+class AgentsAPI:
+    """Strict synthetic agentsV2 server double for one room; follow halo room-rpc.ts."""
+
+    site = "fixture"
+    ALLOWED = {
+        "me": {"op"},
+        "inbox": {"op"},
+        "disconnect": {"op"},
+        "room_list": {"op", "agentsV2"},
+        "room_agents": {"op", "roomId", "agentsV2"},
+        "room_agent_bind": {
+            "op",
+            "roomId",
+            "agentsV2",
+            "alias",
+            "roleText",
+            "consent",
+            "mode",
+            "agentId",
+        },
+        "room_agent_poll": {"op", "roomId", "agentsV2", "agentId"},
+        "room_agent_unbind": {"op", "roomId", "agentsV2", "agentId"},
+        "room_result": {"op", "roomId", "agentsV2", "agentId", "jobId", "revision", "status", "text"},
+        "room_bind": {"op", "roomId", "slot", "consent", "mode"},
+        "room_unbind": {"op", "roomId"},
+        "room_poll": {"op", "roomId"},
+    }
+
+    def __init__(self, v2=True):
+        self.v2 = v2
+        self.devices = {
+            "test": {
+                "site": self.site,
+                "secret": "test",
+                "uid": "owner",
+                "id": "device",
+                "pub": "pub",
+            }
+        }
+        self.room = {
+            "roomId": V2_ID,
+            "label": "12345678",
+            "state": "active",
+            "revision": 1,
+            "expiresAtMs": 4000000000000,
+        }
+        self.agents = {}
+        self.extra_rooms = []
+        self.jobs = {}
+        self.calls = []
+        self.error = None
+        self.lost = False
+        self.lose_bind = False
+        self.bind_error = None
+        self.bad_rooms = False
+        self.bad_agents = False
+        self.counter = 0
+
+    def config(self, secret="test"):
+        return dict(self.devices[secret])
+
+    def add_device(self, uid, device, secret):
+        self.devices[secret] = {
+            "site": self.site,
+            "secret": secret,
+            "uid": uid,
+            "id": device,
+            "pub": "pub-" + device,
+        }
+
+    def new_id(self):
+        self.counter += 1
+        return "12345678-1234-4123-a123-0000000000%02d" % self.counter
+
+    def pause(self):
+        self.room["state"] = "paused"
+        self.room["revision"] += 1
+        self.jobs.clear()
+
+    def results(self, agent=None):
+        return [
+            c
+            for c in self.calls
+            if c["op"] == "room_result" and (agent is None or c["agentId"] == agent)
+        ]
+
+    def ops(self, op):
+        return [c for c in self.calls if c["op"] == op]
+
+    def post(self, path, secret, body):
+        self.calls.append(body)
+        me = self.devices[secret]
+        op = body["op"]
+        allowed = self.ALLOWED.get(op)
+        if self.error:
+            raise self.error
+        if allowed is not None and not set(body) <= allowed:
+            raise Problem("茶室请求被拒绝")
+        if op in (
+            "room_agents",
+            "room_agent_bind",
+            "room_agent_poll",
+            "room_agent_unbind",
+            "room_result",
+        ) and body.get("agentsV2") is not True:
+            raise Problem("茶室请求被拒绝")
+        if op == "me":
+            return {"user": me["uid"], "id": me["id"], "pub": me["pub"], "name": "测试"}
+        if op == "inbox":
+            return {"invitations": []}
+        if op == "disconnect":
+            return {"ok": True}
+        if op == "room_list":
+            if body.get("agentsV2") is True and self.v2:
+                room = dict(self.room)
+                if self.bad_rooms:
+                    room["slot"] = "A"
+                return {"agentsV2": True, "rooms": [room] + [dict(r) for r in self.extra_rooms]}
+            return {
+                "rooms": [
+                    dict(
+                        self.room,
+                        slot="A",
+                        boundHere=any(a["device"] == me["id"] for a in self.agents.values()),
+                    )
+                ]
+            }
+        if op == "room_agents":
+            if any(body["roomId"] == r["roomId"] for r in self.extra_rooms):
+                return {"agentsV2": True, "agents": []}
+            if body["roomId"] != self.room["roomId"]:
+                raise Problem("未找到当前邀请，可能已到期")
+            mine = sorted(
+                (a for a in self.agents.values() if a["uid"] == me["uid"]),
+                key=lambda a: (a["position"], a["alias"]),
+            )
+            return {
+                "agentsV2": True,
+                "agents": [
+                    {
+                        "agentId": a["agentId"],
+                        "alias": a["alias"],
+                        "roleText": a["roleText"],
+                        "state": a["state"],
+                        "position": a["position"],
+                        "boundHere": a["device"] == me["id"] and not a["legacy"],
+                        "legacy": a["legacy"],
+                        **({"extra": True} if self.bad_agents else {}),
+                    }
+                    for a in mine
+                ],
+            }
+        if op == "room_agent_bind":
+            if self.bind_error:
+                raise self.bind_error
+            room_id, alias, mode = body["roomId"], body["alias"], body["mode"]
+            role = body.get("roleText", "")
+            if (
+                room_id != self.room["roomId"]
+                or body.get("consent") is not True
+                or mode not in ("review", "auto")
+                or alias not in "ABCDEF"
+                or type(role) is not str
+                or len(role.strip()) > 240
+                or "\x00" in role
+            ):
+                raise Problem("茶室请求被拒绝")
+            existing = next((a for a in self.agents.values() if a["alias"] == alias), None)
+            agent_id = body.get("agentId")
+            if existing is not None and existing["uid"] != me["uid"]:
+                raise Problem("茶室拒绝了本次操作，请核对人员及设备权限")
+            if agent_id and (existing is None or existing["agentId"] != agent_id):
+                raise Problem("邀请已处理或状态有变化，请刷新")
+            if (
+                existing is not None
+                and existing["device"]
+                and not (
+                    not existing["legacy"]
+                    and existing["device"] == me["id"]
+                    and agent_id == existing["agentId"]
+                )
+            ):
+                raise Problem("邀请已处理或状态有变化，请刷新")
+            mine = [a for a in self.agents.values() if a["uid"] == me["uid"]]
+            if existing is None and (len(mine) >= 2 or len(self.agents) >= 6):
+                raise Problem("邀请已处理或状态有变化，请刷新")
+            if existing is not None and existing["device"] and existing["mode"] != mode:
+                self.pause()
+            if existing is None and self.room.get("remaining"):
+                raise Problem("邀请已处理或状态有变化，请刷新")
+            if existing is None:
+                new_id = self.new_id()
+                self.agents[new_id] = {
+                    "agentId": new_id,
+                    "alias": alias,
+                    "uid": me["uid"],
+                    "device": me["id"],
+                    "mode": mode,
+                    "roleText": role.strip(),
+                    "position": ord(alias) - 64,
+                    "consent": True,
+                    "state": "active",
+                    "legacy": False,
+                }
+            else:
+                new_id = existing["agentId"]
+                existing.update(
+                    device=me["id"], mode=mode, roleText=role.strip(), consent=True, legacy=False
+                )
+            if self.lose_bind:
+                self.lose_bind = False
+                raise Offline("response lost after commit")
+            return {"ok": True, "agentId": new_id, "agentsV2": True}
+        if op == "room_agent_poll":
+            a = self.agents.get(body["agentId"])
+            if a is None or a["device"] != me["id"] or a["state"] != "active":
+                raise Problem("茶室拒绝了本次操作，请核对人员及设备权限")
+            return {
+                "state": self.room["state"],
+                "revision": self.room["revision"],
+                "job": deepcopy(self.jobs.get(a["agentId"])),
+            }
+        if op == "room_result":
+            a = self.agents.get(body["agentId"])
+            if a is None or a["device"] != me["id"]:
+                raise Problem("茶室拒绝了本次操作，请核对人员及设备权限")
+            job = self.jobs.pop(a["agentId"], None)
+            if job is None or job["jobId"] != body["jobId"]:
+                raise Problem("邀请已处理或状态有变化，请刷新")
+            if body["status"] == "ok":
+                if type(body.get("text")) is not str or not body["text"].strip():
+                    raise Problem("茶室请求被拒绝")
+            elif "text" in body:
+                raise Problem("茶室请求被拒绝")
+            if body["revision"] != self.room["revision"]:
+                raise Problem("邀请已处理或状态有变化，请刷新")
+            if self.lost:
+                self.lost = False
+                raise Offline("lost")
+            return {"ok": True}
+        if op == "room_agent_unbind":
+            a = self.agents.get(body["agentId"])
+            if a is None:
+                raise Problem("未找到当前邀请，可能已到期")
+            if a["device"] != me["id"]:
+                raise Problem("茶室拒绝了本次操作，请核对人员及设备权限")
+            del self.agents[a["agentId"]]
+            self.jobs.pop(a["agentId"], None)
+            self.pause()
+            return {"ok": True}
+        return {"ok": True}
+
+
+def make_job(api, agent, text="检查方案", actor="A", revision=None, **extra):
+    a = api.agents[agent]
+    rev = api.room["revision"] if revision is None else revision
+    job = {
+        "roomId": api.room["roomId"],
+        "jobId": str(uuid.uuid4()),
+        "revision": rev,
+        "slot": a["alias"],
+        "events": [{"seq": 1, "actor": actor, "text": text}],
+        "agentId": agent,
+        "roleText": a["roleText"],
+    }
+    job.update(extra)
+    api.jobs[agent] = job
+    return job
+
+
+@pytest.fixture
+def v2(env):
+    api = AgentsAPI()
+    env.api = api
+    tea = env.e.tea = Tea(env.e.store, api, env.clock)
+    tea.save(api.config("test"))
+    tea.sync()
+    env.g = GroupClient(env.e, env.clock, immediate)
+    env.room = api.room["roomId"]
+    base = env.c
+
+    def threads(search="", cursor=None):
+        rows = [{"id": t, "title": "专用会话 " + t[-6:], "updated": int(time.time())} for t in base.tids]
+        return {"rows": [r for r in rows if search in r["title"] or search == r["id"]], "cursor": None}
+
+    base.threads = threads
+
+    def thread(fake=None):
+        fake = fake or base
+        tid = str(uuid.uuid4())
+        fake.tids.append(tid)
+        fake.data[tid] = [{"id": str(uuid.uuid4()), "status": "completed", "items": []}]
+        return tid
+
+    def refresh(g=None):
+        g = g or env.g
+        g.command("refresh")
+        for _ in range(10):
+            g.tick()
+            v = g.v2
+            if g.protocol == "v2" and v and v.rooms and v.server and not v.queue and not v.pending:
+                break
+        assert g.protocol == "v2" and g.v2.rooms and g.v2.server
+        return g
+
+    def bind(g, tid, alias, role="评审", auto=False):
+        g.command("bind", room=api.room, alias=alias, roleText=role, tid=tid, consent=True, auto=auto)
+        for _ in range(10):
+            g.tick()
+            if not g.v2.busy() and not g.v2.pending:
+                break
+        b = next((b for b in g.v2.bindings.values() if b["tid"] == tid), None)
+        assert b and b.get("agentId"), g.view()["message"]
+        return b
+
+    def step(g):
+        due = min((b.get("due", 0) for b in g.v2.bindings.values()), default=0)
+        env.clock.t = max(env.clock.t + 0.1, due)
+        g.tick()
+        g.tick()
+
+    def poll(g=None, n=1):
+        g = g or env.g
+        for _ in range(n):
+            step(g)
+
+    def wait_phase(g, phase, n=16):
+        for _ in range(n):
+            if g.view().get("phase") == phase:
+                return
+            step(g)
+        assert g.view().get("phase") == phase, g.view().get("message")
+
+    env.thread, env.refresh, env.bind, env.poll, env.step, env.wait_phase = (
+        thread,
+        refresh,
+        bind,
+        poll,
+        step,
+        wait_phase,
+    )
+    return env
+
+
+def test_v2_probe_and_refresh(v2):
+    e = v2
+    g = e.g
+    g.command("refresh")
+    assert g.pending[0] == "room_list" and e.api.calls[-1] == {"op": "room_list", "agentsV2": True}
+    g.tick()
+    assert g.protocol == "v2" and g.v2.rooms == [e.api.room] and g.v2.queue == [
+        {"kind": "agents", "roomId": e.room}
+    ]
+    assert g.rooms == []
+    g.tick()
+    assert e.api.calls[-1] == {"op": "room_agents", "roomId": e.room, "agentsV2": True}
+    assert "slot" not in e.api.calls[-1] and "consent" not in e.api.calls[-1]
+    g.tick()
+    view = g.view()
+    assert view["protocol"] == "v2" and view["agents"] == [] and view["rooms"][0]["label"] == "12345678"
+    assert view["rooms"][0].keys() == {"roomId", "label", "state", "revision", "expiresAtMs"}
+    assert not view["label"] and not view["busy"]
+    assert view["message"] == "请选择已加入的房间"
+    # V2 requests never carry V1-only keys.
+    assert all(
+        "slot" not in c and "consent" not in c
+        for c in e.api.calls
+        if c["op"] in ("room_list", "room_agents", "room_agent_poll", "room_agent_unbind")
+    )
+    assert all("agentsV2" in c and "agentId" not in c for c in e.api.calls if c["op"] == "room_list")
+
+
+def test_v2_protocol_probe_falls_back_when_legacy_server_rejects(env):
+    class OldRooms(Rooms):
+        old = True
+
+        def post(self, path, secret, body):
+            if "agentsV2" in body and self.old:
+                self.calls.append(body)
+                raise Problem("茶室请求被拒绝")
+            return super().post(path, secret, body)
+
+    api = env.api = OldRooms()
+    tea = env.e.tea = Tea(env.e.store, api, env.clock)
+    tea.save(api.config)
+    tea.sync()
+    g = env.g = GroupClient(env.e, env.clock, immediate)
+    g.command("refresh")
+    assert g.pending[0] == "room_list" and api.calls[-1] == {"op": "room_list", "agentsV2": True}
+    g.tick()  # the strict legacy server rejects the unknown field: resend plain V1 list
+    assert api.calls[-1] == {"op": "room_list"} and g.pending[0] == "room_list"
+    assert g.protocol is None and not g.rooms
+    g.tick()
+    assert g.protocol == "v1" and g.rooms and not g.pending
+    g.command("bind", room=api.room, tid=env.a, consent=True)
+    g.tick()
+    g.tick()
+    assert g.binding and api.bindings["device"]["mode"] == "review"
+    for _ in range(3):
+        env.clock.add(4)
+        g.tick()
+        g.tick()
+    assert g.view()["phase"] == "confirm" and g.view()["events"]
+    g.command("accept", jid="question")
+    for _ in range(4):
+        env.clock.add(4)
+        g.tick()
+        g.tick()
+    assert g.view()["phase"] == "preview" and len(env.c.sent) == 1
+    g.command("accept", jid="question", text="星海")
+    for _ in range(4):
+        env.clock.add(4)
+        g.tick()
+        g.tick()
+    assert api.results == [
+        {
+            "op": "room_result",
+            "roomId": "room",
+            "revision": 1,
+            "jobId": "question",
+            "text": "星海",
+            "status": "ok",
+        }
+    ]
+    # Nothing after the one probe ever used agentsV2 or agentId.
+    room_calls = [c for c in api.calls if c["op"].startswith("room")]
+    assert room_calls[0] == {"op": "room_list", "agentsV2": True}
+    assert all("agentsV2" not in c and "agentId" not in c for c in room_calls[1:])
+    assert {c["op"] for c in room_calls} <= {
+        "room_list",
+        "room_bind",
+        "room_poll",
+        "room_result",
+    }
+    assert "room_result" in [c["op"] for c in room_calls]
+
+
+def test_v2_protocol_probe_accepts_v1_list_when_flag_absent(env):
+    class FlagOff(Rooms):
+        def post(self, path, secret, body):
+            if body["op"] == "room_list" and "agentsV2" in body:
+                self.calls.append(body)
+                return {"rooms": [self.room.copy()]}
+            return super().post(path, secret, body)
+
+    api = env.api = FlagOff()
+    tea = env.e.tea = Tea(env.e.store, api, env.clock)
+    tea.save(api.config)
+    tea.sync()
+    g = env.g = GroupClient(env.e, env.clock, immediate)
+    g.command("refresh")
+    g.tick()
+    g.tick()
+    assert g.protocol == "v1" and g.rooms and not g.pending
+    assert [c for c in api.calls if c["op"].startswith("room")] == [
+        {"op": "room_list", "agentsV2": True}
+    ]
+    g.command("bind", room=api.room, tid=env.a, consent=True)
+    g.tick()
+    g.tick()
+    assert g.binding and api.bindings["device"]["slot"] == "A"
+
+
+def test_v2_two_local_bindings_stay_independent(v2):
+    e = v2
+    g = e.g
+    e.refresh(g)
+    tid_a = e.a
+    tid_c = e.thread()
+    b_a = e.bind(g, tid_a, "A", role="设计")
+    b_c = e.bind(g, tid_c, "C", role="评审")
+    agent_a, agent_c = b_a["agentId"], b_c["agentId"]
+    assert b_a["key"] == f"{e.room}/{agent_a}" and b_c["key"] == f"{e.room}/{agent_c}"
+    assert b_a["identity"] == b_c["identity"] == ["fixture", "owner", "device"]
+    assert b_a["tid"] == tid_a and b_c["tid"] == tid_c
+    assert b_a["roleText"] == "设计" and b_c["roleText"] == "评审"
+    # Each binding polls its own agentId.
+    job_a = make_job(e.api, agent_a, text="给方案取名")
+    job_c = make_job(e.api, agent_c, text="检查方案")
+    e.poll(g, 2)
+    polls = e.api.ops("room_agent_poll")
+    assert {p["agentId"] for p in polls} == {agent_a, agent_c}
+    assert all(
+        p == {"op": "room_agent_poll", "roomId": e.room, "agentsV2": True, "agentId": p["agentId"]}
+        for p in polls
+    )
+    assert g.view()["selected"] == b_c["key"]  # the newest binding is selected by default
+    g.command("select", key=b_a["key"])
+    view_a = g.view()
+    assert view_a["selected"] == b_a["key"] and view_a["jid"] == job_a["jobId"]
+    assert view_a["events"] == job_a["events"] and view_a["alias"] == "A"
+    g.command("select", key=b_c["key"])
+    view_c = g.view()
+    assert view_c["selected"] == b_c["key"] and view_c["jid"] == job_c["jobId"]
+    assert view_c["events"] == job_c["events"] and view_c["alias"] == "C"
+    assert view_c["roleText"] == "评审"
+    assert len(view_c["agents"]) == 2
+    # C reaches confirm -> accept -> codex -> preview; A keeps its own waiting job.
+    g.command("accept", jid=job_c["jobId"], agentId=agent_c)
+    e.wait_phase(g, "preview")
+    assert len(e.c.sent) == 1 and e.c.sent[0][0] == tid_c
+    draft = g.view()["draft"]
+    g.command("select", key=b_a["key"])
+    assert g.view()["jid"] == job_a["jobId"] and g.view()["phase"] == "confirm"
+    assert g.view()["events"] == job_a["events"]
+    # Submitting C's reply never touches A's binding.
+    g.command("select", key=b_c["key"])
+    g.command("accept", jid=job_c["jobId"], text=draft, agentId=agent_c)
+    e.poll(g, 3)
+    assert [r["agentId"] for r in e.api.results()] == [agent_c]
+    assert e.api.results()[0]["text"] == draft and "slot" not in e.api.results()[0]
+    assert g.v2.bindings[b_a["key"]]["phase"] == "confirm"
+    assert g.v2.bindings[b_a["key"]]["job"]["jobId"] == job_a["jobId"]
+    assert g.v2.bindings[b_a["key"]].get("draft") is None
+    assert g.v2.bindings[b_c["key"]].get("job") is None
+
+
+def test_v2_other_device_b_sees_only_its_own_binding(v2, tmp_path):
+    e = v2
+    api = e.api
+    api.add_device("qa", "device-b", "s-b")
+    g = e.g
+    e.refresh(g)
+    b_a = e.bind(g, e.a, "A", role="设计")
+    b_c = e.bind(g, e.thread(), "C", role="评审")
+    # Second employee on another device and vault.
+    fake_b = type(e.c)()
+    vault = Vault(e.path / "device-b", e.e.store.codec)
+    e.stores.append(vault)
+    engine_b = Engine(vault, fake_b, e.clock)
+    tea_b = engine_b.tea = Tea(vault, api, e.clock)
+    tea_b.save(api.config("s-b"))
+    tea_b.sync()
+    gb = GroupClient(engine_b, e.clock, immediate)
+    e.refresh(gb)
+    tid_b = fake_b.tids[0]
+    b_b = e.bind(gb, tid_b, "B", role="记录")
+    assert b_b["identity"] == ["fixture", "qa", "device-b"]
+    assert {r["alias"] for r in api.agents.values()} == {"A", "B", "C"}
+    assert [a["alias"] for a in g.view()["agents"]] == ["A", "C"]
+    assert [a["alias"] for a in gb.view()["agents"]] == ["B"]
+    job_b = make_job(api, b_b["agentId"], text="B 的问题")
+    e.poll(gb, 2)
+    assert gb.view()["jid"] == job_b["jobId"] and gb.view()["phase"] == "confirm"
+    assert g.view()["agents"][0]["label"] == "12345678"
+    # Owner's bindings never receive B's job and B never receives owner's.
+    job_a = make_job(api, b_a["agentId"], text="A 的问题")
+    e.poll(g, 2)
+    assert gb.view()["jid"] == job_b["jobId"]
+    assert g.v2.bindings[b_a["key"]]["job"]["jobId"] == job_a["jobId"]
+    assert g.v2.bindings[b_c["key"]].get("job") is None
+    assert not [c for c in api.calls if c.get("agentId") == b_b["agentId"] and c["op"] != "room_agent_poll"]
+
+
+def test_v2_unbind_c_never_sends_c_draft_and_keeps_a(v2):
+    e = v2
+    g = e.g
+    api = e.api
+    e.refresh(g)
+    tid_a, tid_c = e.a, e.thread()
+    b_a = e.bind(g, tid_a, "A", role="设计")
+    b_c = e.bind(g, tid_c, "C", role="评审")
+    agent_a, agent_c = b_a["agentId"], b_c["agentId"]
+    job_a = make_job(api, agent_a, text="给方案取名")
+    job_c = make_job(api, agent_c, text="检查方案")
+    e.poll(g, 2)
+    g.command("accept", jid=job_c["jobId"], agentId=agent_c)
+    e.wait_phase(g, "preview")
+    assert g.view()["draft"]
+    g.command("accept", jid=job_a["jobId"], agentId=agent_a)
+    while g.v2.bindings[b_a["key"]].get("phase") != "preview":
+        e.step(g)
+    draft_c = g.v2.bindings[b_c["key"]]["draft"]
+    a_before = deepcopy(g.v2.bindings[b_a["key"]])
+    sent_before = len(e.c.sent)
+    # Unbind C locally first: only C is invalidated, A's record is untouched.
+    g.command("unbind", agentId=agent_c)
+    assert g.v2.bindings[b_c["key"]]["stop"] and "draft" not in g.v2.bindings[b_c["key"]]
+    assert g.v2.bindings[b_a["key"]] == a_before
+    assert g.v2.bindings[b_a["key"]]["draft"]
+    for _ in range(3):
+        e.step(g)
+        if b_c["key"] not in g.v2.bindings:
+            break
+    assert b_c["key"] not in g.v2.bindings and b_a["key"] in g.v2.bindings
+    assert agent_c not in api.agents
+    stored = e.e.store.group_state("agents", "bindings")
+    assert set(stored) == {b_a["key"]}
+    assert stored[b_a["key"]]["anchor"] == a_before["anchor"]
+    assert stored[b_a["key"]]["tid"] == tid_a
+    # After unbind, C produces no further RPC except its own unbind; nothing was sent.
+    first_c_after = next(
+        i
+        for i, c in enumerate(api.calls)
+        if c["op"] == "room_agent_unbind" and c["agentId"] == agent_c
+    )
+    assert all(
+        c["agentId"] == agent_c and c["op"] == "room_agent_unbind"
+        for c in api.calls[first_c_after:]
+        if c.get("agentId") == agent_c
+    )
+    assert not api.results(agent_c) and not api.results()
+    assert len(e.c.sent) == sent_before and all(tid != tid_c for tid, _ in e.c.sent[sent_before:])
+    assert draft_c not in str(api.calls)
+    # The server paused the whole room on unbind; A's draft is gone once A sees that pause,
+    # but its binding, anchor and thread remain, and the next task after resume works.
+    for _ in range(3):
+        e.step(g)
+    assert b_a["key"] in g.v2.bindings and not g.v2.bindings[b_a["key"]].get("stop")
+    assert g.v2.bindings[b_a["key"]]["tid"] == tid_a
+    api.room.update(state="active")
+    job_next = make_job(api, agent_a, text="恢复后新任务")
+    for _ in range(4):
+        e.step(g)
+        if g.v2.bindings[b_a["key"]].get("phase") == "confirm":
+            break
+    assert g.v2.bindings[b_a["key"]]["job"]["jobId"] == job_next["jobId"]
+    g.command("select", key=b_a["key"])
+    g.command("accept", jid=job_next["jobId"], agentId=agent_a)
+    e.wait_phase(g, "preview")
+    e.c.output = "恢复后回答"
+    g.command("accept", jid=job_next["jobId"], text="恢复后回答", agentId=agent_a)
+    e.poll(g, 3)
+    assert [(r["agentId"], r["jobId"], r["status"]) for r in api.results()] == [
+        (agent_a, job_next["jobId"], "ok")
+    ]
+    assert g.v2.bindings[b_a["key"]]["anchor"] == e.e.store.group_state("job", job_next["jobId"])["end"]
+
+
+@pytest.mark.parametrize("phase", ["auto", "confirm", "preview"])
+def test_v2_unbind_during_pending_states_sends_nothing(v2, phase):
+    e = v2
+    g = e.g
+    api = e.api
+    e.refresh(g)
+    tid = e.a
+    b = e.bind(g, tid, "C", role="评审", auto=phase == "auto")
+    agent = b["agentId"]
+    job = make_job(api, agent, text="检查方案")
+    if phase == "auto":
+        pass  # unbound before any poll can claim the job
+    else:
+        e.poll(g, 2)
+        assert g.view()["phase"] == "confirm"
+        if phase == "preview":
+            g.command("accept", jid=job["jobId"], agentId=agent)
+            e.wait_phase(g, "preview")
+    sent_before = len(e.c.sent)
+    api.room.update(state="active")
+    g.command("unbind", agentId=agent)
+    assert g.v2.bindings[b["key"]]["stop"]
+    for _ in range(4):
+        e.step(g)
+        if b["key"] not in g.v2.bindings:
+            break
+    assert b["key"] not in g.v2.bindings and not g.v2.bindings
+    assert not api.results(agent) and not api.results()
+    assert len(e.c.sent) == sent_before
+    assert job["jobId"] not in str(e.c.sent)
+    assert e.e.store.group_state("agents", "bindings") == {}
+    assert "draft" not in e.e.store.group_state("agents", "bindings")
+    ops = [c for c in api.calls if c.get("agentId") == agent]
+    assert ops[-1]["op"] == "room_agent_unbind"
+    assert all(c["op"] in ("room_agent_poll", "room_agent_unbind") for c in ops)
+    # A duplicate unbind is rejected cleanly once the record is gone.
+    with pytest.raises(Problem, match="绑定"):
+        g.command("unbind", agentId=agent)
+
+
+def test_v2_unbind_by_key_targets_pending_reservation_only(v2):
+    e = v2
+    g = e.g
+    api = e.api
+    e.refresh(g)
+    b = e.bind(g, e.a, "A", role="设计")
+    tid = e.thread()
+    g.command("bind", room=api.room, alias="C", roleText="评审", tid=tid, consent=True)
+    (key,) = [k for k in g.v2.bindings if k != b["key"]]
+    assert g.v2.bindings[key]["pending"] and not g.v2.bindings[key].get("sent")
+    # The UI targets the selected record by key; a reservation has no agentId yet.
+    g.command("unbind", key=key, agentId=None)
+    assert g.v2.bindings[key]["stop"] and not g.v2.bindings[b["key"]].get("stop")
+    assert g.v2.selected == key
+    before = len(api.ops("room_agent_bind"))
+    for _ in range(3):
+        e.step(g)
+    assert key not in g.v2.bindings and b["key"] in g.v2.bindings
+    assert len(api.ops("room_agent_bind")) == before
+    assert b["key"] in e.e.store.group_state("agents", "bindings")
+    assert g.v2.bindings[b["key"]]["tid"] == e.a
+    with pytest.raises(Problem, match="绑定"):
+        g.command("unbind", key=key)
+
+
+def test_v2_bind_guards_and_thread_occupancy(v2):
+    e = v2
+    g = e.g
+    api = e.api
+    e.refresh(g)
+    b = e.bind(g, e.a, "A", role="设计")
+    agent = b["agentId"]
+    assert reserved(e.e.store, e.a, e.e.client)
+    # Engine mutual chat cannot reuse the V2-bound thread, in either direction.
+    with pytest.raises(Problem, match="群任务"):
+        e.local()
+    tid_c = e.thread()
+    with pytest.raises(Problem, match="占用"):
+        g.command("bind", room=api.room, alias="C", tid=e.a, consent=True)
+    with pytest.raises(Problem, match="别名"):
+        g.command("bind", room=api.room, alias="A", tid=tid_c, consent=True)
+    with pytest.raises(Problem, match="别名"):
+        g.command("bind", room=api.room, alias="A", tid=tid_c, consent=True, auto=True)
+    # A different room of the same employee cannot reuse the thread either.
+    other = dict(api.room, roomId="22222222-2222-4222-a222-222222222222", label="87654321")
+    api.extra_rooms.append(other)
+    e.refresh(g)
+    with pytest.raises(Problem, match="占用"):
+        g.command("bind", room=other, alias="C", tid=e.a, consent=True)
+    with pytest.raises(Problem, match="占用"):
+        g.command("bind", room=other, alias="C", tid=e.a, consent=True, auto=True)
+    api.extra_rooms.remove(other)
+    e.refresh(g)
+    with pytest.raises(Problem, match="授权"):
+        g.command("bind", room=api.room, alias="C", tid=tid_c, consent=False)
+    with pytest.raises(Problem, match="别名"):
+        g.command("bind", room=api.room, alias="G", tid=tid_c, consent=True)
+    with pytest.raises(Problem, match="职责"):
+        g.command("bind", room=api.room, alias="C", roleText="评" * 241, tid=tid_c, consent=True)
+    with pytest.raises(Problem, match="职责"):
+        g.command("bind", room=api.room, alias="C", roleText="评\x00审", tid=tid_c, consent=True)
+    # A server rejection removes only the refused reservation: nothing is sent, nothing stays occupied.
+    api.bind_error = Problem("邀请已处理或状态有变化，请刷新")
+    sent_before = len(e.c.sent)
+    g.command("bind", room=api.room, alias="C", roleText="评审", tid=tid_c, consent=True)
+    assert reserved(e.e.store, tid_c, e.e.client)
+    e.step(g)
+    e.step(g)
+    assert "服务器拒绝绑定" in g.view()["message"]
+    assert not g.v2.busy() and all(b["alias"] != "C" for b in g.v2.bindings.values())
+    assert not reserved(e.e.store, tid_c, e.e.client)
+    assert len(e.c.sent) == sent_before
+    api.bind_error = None
+    # Unbind A, let the server confirm, then the same thread may be bound to a new alias.
+    g.command("unbind", agentId=agent)
+    for _ in range(3):
+        e.step(g)
+    assert not g.v2.bindings and not reserved(e.e.store, e.a, e.e.client)
+    api.room.update(state="active")
+    b2 = e.bind(g, e.a, "C", role="评审")
+    assert b2["alias"] == "C" and b2["key"].endswith(b2["agentId"])
+    assert reserved(e.e.store, e.a, e.e.client)
+
+
+def test_v2_local_mutual_chat_hides_thread_from_bind(v2):
+    e = v2
+    g = e.g
+    api = e.api
+    e.refresh(g)
+    e.local()  # occupies env.a and env.b
+    for tid in (e.a, e.b):
+        # Engine-local rooms are not Vault group state, yet the V2 bind must refuse their threads.
+        assert not reserved(e.e.store, tid, e.e.client)
+        with pytest.raises(Problem, match="占用"):
+            g.command("bind", room=api.room, alias="C", tid=tid, consent=True)
+        with pytest.raises(Problem, match="占用"):
+            g.command("bind", room=api.room, alias="C", tid=tid, consent=True, auto=True)
+    assert not g.v2.bindings and not g.v2.busy()
+    # Once the local room ends, the same thread can be bound.
+    room = next(iter(e.e.rooms.values()))
+    e.e.action(room.id, "stop")
+    assert room.terminal
+    b = e.bind(g, e.a, "C", role="评审")
+    assert b["tid"] == e.a and reserved(e.e.store, e.a, e.e.client)
+
+
+def test_v2_pending_reservation_occupies_thread_and_survives_restart(v2):
+    e = v2
+    g = e.g
+    api = e.api
+    e.refresh(g)
+    tid = e.thread()
+    calls = []
+
+    def defer(call):
+        future = Future()
+        calls.append((future, call))
+        return future
+
+    g.submit = defer
+    g.command("bind", room=api.room, alias="C", roleText="评审", tid=tid, consent=True)
+    g.tick()
+    assert len(calls) == 1 and g.v2.pending and g.v2.busy()
+    (key,) = list(g.v2.bindings)
+    assert g.v2.bindings[key]["pending"] and g.v2.bindings[key]["sent"]
+    assert reserved(e.e.store, tid, e.e.client)
+    with pytest.raises(Problem, match="占用"):
+        g.command("bind", room=api.room, alias="A", tid=tid, consent=True)
+    # A second bind is refused while the first reservation is in flight.
+    with pytest.raises(Problem, match="请等待上次操作完成"):
+        g.command("bind", room=api.room, alias="A", tid=e.thread(), consent=True)
+    # Restart while the reservation is pending: the thread stays reserved, nothing is resent.
+    g2 = GroupClient(e.e, e.clock, immediate)
+    assert g2.protocol == "v2" and list(g2.v2.bindings) == [key]
+    before = len(api.calls)
+    g2.tick()
+    assert len(api.calls) == before and reserved(e.e.store, tid, e.e.client)
+    e.refresh(g2)
+    with pytest.raises(Problem, match="占用"):
+        g2.command("bind", room=api.room, alias="A", tid=tid, consent=True)
+    # The original response lands: the reservation becomes the confirmed binding.
+    future, call = calls.pop()
+    future.set_result(call())
+    g.tick()
+    b = g.v2.bindings[next(iter(g.v2.bindings))]
+    assert b["alias"] == "C" and b["agentId"] and not b.get("pending")
+    assert b["key"] == f"{e.room}/{b['agentId']}" and reserved(e.e.store, tid, e.e.client)
+    # Unbinding a reservation that never reached the server just drops it locally.
+    tid2 = e.thread()
+    ops_before = len(api.ops("room_agent_bind"))
+    g.command("bind", room=api.room, alias="A", tid=tid2, consent=True)
+    (key2,) = [k for k in g.v2.bindings if g.v2.bindings[k]["tid"] == tid2]
+    assert not g.v2.bindings[key2].get("sent")
+    g.command("unbind", agentId=None)
+    assert all(b["stop"] for b in g.v2.bindings.values())
+    g.submit = immediate
+    for _ in range(4):
+        e.step(g)
+    assert not g.v2.bindings and not reserved(e.e.store, tid, e.e.client)
+    assert not reserved(e.e.store, tid2, e.e.client)
+    assert len(api.ops("room_agent_bind")) == ops_before
+    assert [c["agentId"] for c in api.ops("room_agent_unbind")] == [b["agentId"]]
+
+
+def test_v2_restart_restores_bindings_and_forces_review(v2):
+    e = v2
+    g = e.g
+    api = e.api
+    e.refresh(g)
+    tid_a, tid_c = e.a, e.thread()
+    b_a = e.bind(g, tid_a, "A", role="设计")
+    b_c = e.bind(g, tid_c, "C", role="评审", auto=True)
+    assert g.v2.bindings[b_c["key"]]["auto"]
+    assert api.agents[b_c["agentId"]]["mode"] == "auto"
+    anchors = {k: b["anchor"] for k, b in g.v2.bindings.items()}
+    g = e.g = GroupClient(e.e, e.clock, immediate)
+    assert g.protocol == "v2" and set(g.v2.bindings) == {b_a["key"], b_c["key"]}
+    assert all(not b.get("auto") for b in g.v2.bindings.values())
+    assert g.v2.bindings[b_a["key"]]["tid"] == tid_a
+    assert g.v2.bindings[b_c["key"]]["tid"] == tid_c
+    assert g.v2.bindings[b_c["key"]]["roleText"] == "评审"
+    assert g.v2.bindings[b_c["key"]]["mode"] == "auto"  # remembered only for confirmation/display
+    assert {k: b["anchor"] for k, b in g.v2.bindings.items()} == anchors
+    g.command("select", key=b_c["key"])
+    assert g.view()["mode"] == "review" and g.view()["auto"] is False
+    assert next(a for a in g.view()["agents"] if a["key"] == b_c["key"])["storedMode"] == "auto"
+    job_c = make_job(api, b_c["agentId"], text="重启后的任务")
+    for _ in range(3):
+        e.step(g)
+    # Restored auto never auto-sends: the job waits for explicit confirmation.
+    assert g.view()["phase"] == "confirm" and not e.c.sent and not api.results()
+    g.command("accept", jid=job_c["jobId"], agentId=b_c["agentId"])
+    e.wait_phase(g, "preview")
+    assert len(e.c.sent) == 1 and not api.results()
+    # An unattempted ok result persisted before a restart comes back as a preview draft.
+    stored = e.e.store.group_state("agents", "bindings")
+    stored[b_c["key"]].update(
+        phase="sending",
+        result={
+            "roomId": e.room,
+            "jobId": job_c["jobId"],
+            "revision": 1,
+            "status": "ok",
+            "text": "旧稿",
+        },
+    )
+    stored[b_c["key"]].pop("draft", None)
+    with e.e.store.group_write():
+        e.e.store.group_state("agents", "bindings", stored)
+    g = e.g = GroupClient(e.e, e.clock, immediate)
+    b = g.v2.bindings[b_c["key"]]
+    assert b["phase"] == "preview" and b["draft"] == "旧稿" and "result" not in b
+    g.tick()
+    assert not api.results(agent=b_c["agentId"])
+
+
+def test_v2_mode_switch_keeps_role_and_reports_pause(v2):
+    e = v2
+    g = e.g
+    api = e.api
+    e.refresh(g)
+    tid = e.thread()
+    b = e.bind(g, tid, "C", role="评审")
+    agent = b["agentId"]
+    room_id = e.room
+    binds_before = len(api.ops("room_agent_bind"))
+    with pytest.raises(Problem, match="确认"):
+        g.command("mode", mode="auto", confirm=False, roomId=room_id, alias="C", agentId=agent)
+    with pytest.raises(Problem, match="确认"):
+        g.command("mode", mode="auto", confirm=None, roomId=room_id, alias="C", agentId=agent)
+    with pytest.raises(Problem, match="模式"):
+        g.command("mode", mode="always", confirm=True, roomId=room_id, alias="C", agentId=agent)
+    with pytest.raises(Problem, match="核对"):
+        g.command("mode", mode="auto", confirm=True, roomId=room_id, alias="A", agentId=agent)
+    with pytest.raises(Problem, match="核对"):
+        g.command("mode", mode="auto", confirm=True, roomId=agent, alias="C", agentId=agent)
+    with pytest.raises(Problem, match="请先绑定 Agent"):
+        g.command("mode", mode="auto", confirm=True, roomId=room_id, alias="C", agentId="other")
+    assert len(api.ops("room_agent_bind")) == binds_before and not g.v2.bindings[b["key"]].get("switch")
+    g.command("mode", mode="auto", confirm=True, roomId=room_id, alias="C", agentId=agent)
+    assert g.view()["switching"] and g.view()["busy"] and not g.view()["auto"]
+    assert "暂停" in g.view()["message"] and "房主" in g.view()["message"]
+    g.tick()
+    assert api.calls[-1] == {
+        "op": "room_agent_bind",
+        "roomId": room_id,
+        "agentsV2": True,
+        "agentId": agent,
+        "alias": "C",
+        "roleText": "评审",
+        "consent": True,
+        "mode": "auto",
+    }
+    g.tick()
+    assert g.v2.bindings[b["key"]]["auto"] and g.view()["mode"] == "auto"
+    assert not g.view()["switching"]
+    assert "暂停" in g.view()["message"] and "房主" in g.view()["message"]
+    assert api.agents[agent]["mode"] == "auto" and api.agents[agent]["roleText"] == "评审"
+    assert api.room["state"] == "paused" and api.room["revision"] == 2
+    e.step(g)
+    assert g.view()["message"] == "已暂停" and not g.view()["phase"]
+    assert g.v2.bindings[b["key"]]["revision"] == 2
+    # Refresh shows the paused room state next to the binding.
+    e.refresh(g)
+    summary = next(a for a in g.view()["agents"] if a["key"] == b["key"])
+    assert summary["roomState"] == "paused" and summary["mode"] == "auto"
+    assert "state" not in api.calls[-1] and "slot" not in api.calls[-1]
+    # Switching back to review also carries agentId + alias + the stored roleText, and pauses.
+    g.command("mode", mode="review", confirm=False, roomId=room_id, alias="C", agentId=agent)
+    g.tick()
+    assert api.calls[-1] == {
+        "op": "room_agent_bind",
+        "roomId": room_id,
+        "agentsV2": True,
+        "agentId": agent,
+        "alias": "C",
+        "roleText": "评审",
+        "consent": True,
+        "mode": "review",
+    }
+    g.tick()
+    assert not g.v2.bindings[b["key"]]["auto"] and g.v2.bindings[b["key"]]["mode"] == "review"
+    assert "已切回逐条确认" in g.view()["message"] and "暂停" in g.view()["message"]
+    assert api.agents[agent]["mode"] == "review" and api.agents[agent]["roleText"] == "评审"
+    # Current mode is a no-op and never hits the wire.
+    before = len(api.ops("room_agent_bind"))
+    g.command("mode", mode="review", confirm=False, roomId=room_id, alias="C", agentId=agent)
+    assert "当前已是" in g.view()["message"] and len(api.ops("room_agent_bind")) == before
+    # Poll catches the new paused revision, then the host resumes on the same revision.
+    for _ in range(3):
+        e.step(g)
+    assert g.v2.bindings[b["key"]]["revision"] == api.room["revision"]
+    api.room.update(state="active")
+    # Role for the next round comes from the job's own roleText; stored prompts never change.
+    job1 = make_job(api, agent, text="第一轮")
+    for _ in range(4):
+        e.step(g)
+        if g.view().get("phase") == "confirm":
+            break
+    assert g.view().get("jid") == job1["jobId"] and g.view()["phase"] == "confirm"
+    g.command("accept", jid=job1["jobId"], agentId=agent)
+    e.wait_phase(g, "preview")
+    prompt1 = e.c.sent[-1][1]
+    assert '"role":"评审"' in prompt1 and "参与者 C" in prompt1
+    stored1 = e.e.store.group_state("job", job1["jobId"])["prompt"]
+    g.command("accept", jid=job1["jobId"], text="第一轮答复", agentId=agent)
+    e.poll(g, 3)
+    assert [r["jobId"] for r in api.results(agent)] == [job1["jobId"]]
+    api.agents[agent]["roleText"] = "记录员"
+    job2 = make_job(api, agent, text="第二轮")
+    assert job2["roleText"] == "记录员"
+    for _ in range(4):
+        e.step(g)
+        if g.view().get("phase") == "confirm" and g.view().get("jid") == job2["jobId"]:
+            break
+    assert g.view().get("jid") == job2["jobId"] and g.view()["phase"] == "confirm"
+    g.command("accept", jid=job2["jobId"], agentId=agent)
+    e.wait_phase(g, "preview")
+    assert '"role":"记录员"' in e.c.sent[-1][1] and "参与者 C" in e.c.sent[-1][1]
+    assert e.e.store.group_state("job", job1["jobId"])["prompt"] == stored1
+    assert "记录员" not in stored1
+
+
+def test_v2_mode_failures_keep_manual_and_stay_bound(v2):
+    e = v2
+    g = e.g
+    api = e.api
+    e.refresh(g)
+    b = e.bind(g, e.thread(), "C", role="评审")
+    agent = b["agentId"]
+    api.bind_error = Problem("茶室请求被拒绝")
+    g.command("mode", mode="auto", confirm=True, roomId=e.room, alias="C", agentId=agent)
+    g.tick()
+    g.tick()
+    assert not g.v2.bindings[b["key"]]["auto"] and not g.v2.bindings[b["key"]]["switch"]
+    assert "服务器未接受模式切换" in g.view()["message"] and "逐条确认" in g.view()["message"]
+    assert b["key"] in g.v2.bindings and api.room["revision"] == 1
+    api.bind_error = None
+    api.error = Offline("down")
+    g.command("mode", mode="auto", confirm=True, roomId=e.room, alias="C", agentId=agent)
+    e.step(g)
+    assert not g.v2.bindings[b["key"]]["auto"] and "模式未同步" in g.view()["message"]
+    assert "逐条确认" in g.view()["message"]
+    api.error = None
+    e.clock.add(40)
+    e.poll(g, 2)
+    assert not g.v2.bindings[b["key"]]["auto"]
+
+
+def test_v2_offline_unbind_retries_then_disconnect_clears_all(v2):
+    e = v2
+    g = e.g
+    api = e.api
+    e.refresh(g)
+    b_a = e.bind(g, e.a, "A", role="设计")
+    b_c = e.bind(g, e.thread(), "C", role="评审")
+    agent_c = b_c["agentId"]
+    api.error = Offline("down")
+    g.command("unbind", agentId=agent_c)
+    assert g.v2.bindings[b_c["key"]]["stop"] and not g.v2.bindings[b_a["key"]].get("stop")
+    e.step(g)
+    assert b_c["key"] in g.v2.bindings and b_c["key"] in e.e.store.group_state("agents", "bindings")
+    assert b_a["key"] in g.v2.bindings and "result" not in g.v2.bindings[b_a["key"]]
+    assert "网络异常" in g.view()["message"]
+    api.error = None
+    e.clock.add(40)
+    first = len(api.ops("room_agent_unbind"))
+    e.step(g)
+    e.step(g)
+    assert b_c["key"] not in g.v2.bindings and b_a["key"] in g.v2.bindings
+    assert len(api.ops("room_agent_unbind")) == first + 1
+    assert api.ops("room_agent_unbind")[-1] == {
+        "op": "room_agent_unbind",
+        "roomId": e.room,
+        "agentsV2": True,
+        "agentId": agent_c,
+    }
+    assert b_c["tid"] not in str(api.calls[-1])
+    # 401 device revocation clears every binding and the device config.
+    api.error = Disconnected()
+    e.step(g)
+    assert not g.v2.bindings and g.tea.config == {}
+    assert e.e.store.group_state("agents", "bindings") == {}
+    api.error = None
+    g.tick()
+    assert not g.v2.bindings
+
+
+def test_v2_unbind_all_and_device_revoke_clear_every_binding(v2):
+    e = v2
+    g = e.g
+    api = e.api
+    e.refresh(g)
+    b_a = e.bind(g, e.a, "A", role="设计")
+    b_c = e.bind(g, e.thread(), "C", role="评审")
+    g.unbind_all()
+    assert all(b["stop"] for b in g.v2.bindings.values())
+    assert "result" not in b_a and "job" not in b_a
+    # tea_revoke in the service saves an empty device config; the next tick clears all bindings.
+    g.tea.save({})
+    before = len(api.ops("room_agent_unbind"))
+    g.tick()
+    assert not g.v2.bindings and e.e.store.group_state("agents", "bindings") == {}
+    assert len(api.ops("room_agent_unbind")) == before
+
+
+def test_v2_device_revoke_with_zero_bindings_still_disconnects(v2):
+    e = v2
+    api = e.api
+
+    def serve(g):
+        svc = Service(e.path, e.c)
+        svc.engine = e.e
+        svc.group = g
+        return svc
+
+    def reconnect():
+        e.e.tea.save(api.config("test"))
+        e.e.tea.sync()
+        return GroupClient(e.e, e.clock, immediate)
+
+    # 1. agentsV2 negotiated, nothing bound yet: revoke must not fail with "请先绑定 Agent".
+    g = e.g
+    e.refresh(g)
+    assert g.protocol == "v2" and g.v2 is not None and not g.v2.bindings
+    svc = serve(g)
+    svc.dispatch("tea_revoke", {})
+    assert g.tea.config == {} and e.e.store.device() == {}
+    assert len(api.ops("disconnect")) == 1
+    g.tick()
+    assert not g.v2.bindings and not g.v2.active()
+
+    # 2. Bound then fully unbound through the server: zero bindings remain, revoke still works.
+    g2 = reconnect()
+    e.refresh(g2)
+    b = e.bind(g2, e.thread(), "C", role="评审")
+    g2.command("unbind", agentId=b["agentId"])
+    for _ in range(3):
+        e.step(g2)
+        if not g2.v2.bindings:
+            break
+    assert not g2.v2.bindings and g2.protocol == "v2"
+    svc = serve(g2)
+    before = len(api.ops("disconnect"))
+    svc.dispatch("tea_revoke", {})
+    assert g2.tea.config == {} and e.e.store.device() == {}
+    assert len(api.ops("disconnect")) == before + 1
+
+    # 3. Control: a binding is still present, so it is stopped before the device disconnects.
+    g3 = reconnect()
+    e.refresh(g3)
+    b = e.bind(g3, e.thread(), "A", role="设计")
+    svc = serve(g3)
+    before = len(api.ops("disconnect"))
+    svc.dispatch("tea_revoke", {})
+    assert g3.v2.bindings[b["key"]].get("stop")
+    assert g3.tea.config == {} and len(api.ops("disconnect")) == before + 1
+    g3.tick()
+    assert not g3.v2.bindings and e.e.store.group_state("agents", "bindings") == {}
+    assert not reserved(e.e.store, b["tid"], e.e.client)
+
+
+def test_v2_bind_offline_unconfirmed_reservation_is_released(v2):
+    e = v2
+    g = e.g
+    api = e.api
+    e.refresh(g)
+    tid = e.thread()
+    api.error = Offline("connection reset before response")
+    g.command("bind", room=api.room, alias="C", roleText="评审", tid=tid, consent=True)
+    e.step(g)
+    (key,) = list(g.v2.bindings)
+    b = g.v2.bindings[key]
+    assert b["pending"] and b["sent"] and b["unreplied"] and not b["agentId"]
+    assert "网络异常" in g.view()["message"]
+    assert reserved(e.e.store, tid, e.e.client) and g.v2.active()
+    api.error = None
+    e.clock.add(40)
+    # Refresh confirms from room_agents that this device holds no such agent: the unanswered
+    # bind never landed, so the reservation is cleared for retry (or for the user to unbind).
+    e.refresh(g)
+    b = g.v2.bindings[key]
+    assert b["pending"] and not b["sent"] and "unreplied" not in b
+    assert reserved(e.e.store, tid, e.e.client)
+    assert "重试" in g.view()["message"]
+    bind_ops = len(api.ops("room_agent_bind"))
+    g.command("unbind", key=key)
+    for _ in range(3):
+        e.step(g)
+        if not g.v2.bindings:
+            break
+    assert key not in g.v2.bindings and not g.v2.bindings
+    assert not reserved(e.e.store, tid, e.e.client)
+    assert not g.v2.active() and not g.v2.busy()
+    assert len(api.ops("room_agent_bind")) == bind_ops
+    assert not api.ops("room_agent_unbind")
+    # The same dedicated thread can now be bound to a new alias.
+    b2 = e.bind(g, tid, "A", role="设计")
+    assert b2["alias"] == "A" and b2["agentId"] and reserved(e.e.store, tid, e.e.client)
+
+
+def test_v2_bind_offline_retries_after_confirmed_absence(v2):
+    e = v2
+    g = e.g
+    api = e.api
+    e.refresh(g)
+    tid = e.thread()
+    api.error = Offline("connection reset before response")
+    g.command("bind", room=api.room, alias="C", roleText="评审", tid=tid, consent=True)
+    e.step(g)
+    assert len(api.ops("room_agent_bind")) == 1 and len(api.agents) == 0
+    api.error = None
+    e.clock.add(40)
+    e.refresh(g)
+    (key,) = list(g.v2.bindings)
+    assert g.v2.bindings[key]["pending"] and not g.v2.bindings[key]["sent"]
+    # The server confirmed nothing was created, so the next tick resends the same bind intent.
+    e.step(g)
+    b = next(iter(g.v2.bindings.values()))
+    assert b["alias"] == "C" and b["agentId"] and not b.get("pending") and not b.get("unreplied")
+    assert len(api.ops("room_agent_bind")) == 2 and len(api.agents) == 1
+    assert reserved(e.e.store, tid, e.e.client)
+
+
+def test_v2_bind_offline_server_committed_is_adopted(v2):
+    e = v2
+    g = e.g
+    api = e.api
+    e.refresh(g)
+    tid = e.thread()
+    api.lose_bind = True
+    g.command("bind", room=api.room, alias="C", roleText="评审", tid=tid, consent=True)
+    e.step(g)
+    (key,) = list(g.v2.bindings)
+    assert g.v2.bindings[key]["pending"] and g.v2.bindings[key]["sent"]
+    assert g.v2.bindings[key]["unreplied"] and not g.v2.bindings[key]["agentId"]
+    (agent,) = list(api.agents)
+    assert api.agents[agent]["alias"] == "C"
+    api.error = None
+    e.clock.add(40)
+    # The response was lost after the server committed: refresh adopts the existing agent.
+    e.refresh(g)
+    confirmed = f"{e.room}/{agent}"
+    assert key not in g.v2.bindings and list(g.v2.bindings) == [confirmed]
+    b = g.v2.bindings[confirmed]
+    assert b["agentId"] == agent and b["tid"] == tid
+    assert not b.get("pending") and not b.get("sent") and not b.get("unreplied")
+    assert reserved(e.e.store, tid, e.e.client)
+    assert len(api.ops("room_agent_bind")) == 1
+    # The adopted binding unbinds through the normal server RPC.
+    g.command("unbind", agentId=agent)
+    for _ in range(3):
+        e.step(g)
+        if not g.v2.bindings:
+            break
+    assert not g.v2.bindings and not reserved(e.e.store, tid, e.e.client)
+    assert [c["agentId"] for c in api.ops("room_agent_unbind")] == [agent]
+
+
+def test_v2_restart_with_unanswered_bind_converges(v2):
+    e = v2
+    g = e.g
+    api = e.api
+    e.refresh(g)
+    tid = e.thread()
+    calls = []
+
+    def defer(call):
+        future = Future()
+        calls.append((future, call))
+        return future
+
+    g.submit = defer
+    g.command("bind", room=api.room, alias="C", roleText="评审", tid=tid, consent=True)
+    g.tick()
+    (key,) = list(g.v2.bindings)
+    assert len(calls) == 1 and g.v2.bindings[key]["sent"]
+    # Restart before the bind answer was consumed: nothing is resent until the server is consulted.
+    g2 = GroupClient(e.e, e.clock, immediate)
+    assert g2.v2.bindings[key]["unreplied"] and reserved(e.e.store, tid, e.e.client)
+    before = len(api.calls)
+    g2.tick()
+    assert len(api.calls) == before
+    e.refresh(g2)
+    # room_agents confirms the in-flight request never created an agent: the bind is retried once.
+    assert g2.v2.bindings[key]["pending"] and not g2.v2.bindings[key]["sent"]
+    e.step(g2)
+    b = next(iter(g2.v2.bindings.values()))
+    assert b["alias"] == "C" and b["agentId"] and not b.get("pending")
+    assert len(api.ops("room_agent_bind")) == 1  # the first call never reached the server
+    assert [c["alias"] for c in api.ops("room_agent_bind")] == ["C"]
+    assert reserved(e.e.store, tid, e.e.client)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"agentId": "11111111-1111-4111-a111-111111111111"},
+        {"roomId": "22222222-2222-4222-a222-222222222222"},
+        {"slot": "C"},
+        {"roleText": None},
+        {"roleText": "评" * 241},
+        {"roleText": "评\x00审"},
+    ],
+)
+def test_v2_foreign_or_malformed_job_fails_only_that_binding(v2, change):
+    e = v2
+    g = e.g
+    api = e.api
+    e.refresh(g)
+    b_a = e.bind(g, e.a, "A", role="设计")
+    b_c = e.bind(g, e.thread(), "C", role="评审")
+    agent_a, agent_c = b_a["agentId"], b_c["agentId"]
+    job_c = make_job(api, agent_c, text="检查方案")
+    bad = make_job(api, agent_a, text="冒充任务")
+    bad.update(change)
+    api.jobs[agent_a] = bad
+    polls_before = len([c for c in api.ops("room_agent_poll") if c["agentId"] == agent_a])
+    for _ in range(3):
+        e.step(g)
+        if g.v2.bindings.get(b_a["key"], {}).get("halted"):
+            break
+    assert g.v2.bindings[b_a["key"]]["halted"]
+    assert not g.v2.bindings[b_c["key"]].get("halted")
+    assert e.e.store.group_state("job", bad["jobId"]) is None
+    assert not api.results()
+    # Exactly one poll carried the bad job; a halted binding never polls again.
+    polls_a = [c for c in api.ops("room_agent_poll") if c["agentId"] == agent_a]
+    assert len(polls_a) == polls_before + 1
+    for _ in range(3):
+        e.step(g)
+    assert len([c for c in api.ops("room_agent_poll") if c["agentId"] == agent_a]) == polls_before + 1
+    # The other binding keeps working, and the halted record is kept until the user unbinds.
+    g.command("select", key=b_c["key"])
+    g.command("accept", jid=job_c["jobId"], agentId=agent_c)
+    e.wait_phase(g, "preview")
+    assert len(e.c.sent) == 1 and e.c.sent[0][0] == b_c["tid"]
+    assert b_a["key"] in g.v2.bindings and b_a["key"] in e.e.store.group_state("agents", "bindings")
+    with pytest.raises(Problem, match="停用"):
+        g.command("mode", mode="auto", confirm=True, roomId=e.room, alias="A", agentId=agent_a)
+    g.command("unbind", agentId=agent_a)
+    for _ in range(3):
+        e.step(g)
+    assert b_a["key"] not in g.v2.bindings and b_c["key"] in g.v2.bindings
+
+
+def test_v2_strict_room_and_agents_responses_keep_bindings(v2):
+    e = v2
+    g = e.g
+    api = e.api
+    e.refresh(g)
+    b = e.bind(g, e.thread(), "C", role="评审")
+    api.bad_rooms = True
+    g.command("refresh")
+    for _ in range(3):
+        g.tick()
+    assert "房间格式错误" in g.view()["message"]
+    assert b["key"] in g.v2.bindings and g.v2.rooms == [dict(api.room)]
+    api.bad_rooms = False
+    api.bad_agents = True
+    e.refresh(g)
+    assert "房间格式错误" in g.view()["message"]
+    assert b["key"] in g.v2.bindings and api.agents[b["agentId"]]["agentId"] in g.v2.bindings[b["key"]]["agentId"]
+    api.bad_agents = False
+    e.refresh(g)
+    assert b["key"] in g.v2.bindings
+
+
+def test_v2_refresh_prunes_room_or_agent_removed_on_server(v2):
+    e = v2
+    g = e.g
+    api = e.api
+    e.refresh(g)
+    b_a = e.bind(g, e.a, "A", role="设计")
+    b_c = e.bind(g, e.thread(), "C", role="评审")
+    del api.agents[b_c["agentId"]]
+    e.refresh(g)
+    assert b_c["key"] not in g.v2.bindings and b_a["key"] in g.v2.bindings
+    api.devices["test"]["uid"] = "owner"
+    api.agents.clear()
+    api.room["expiresAtMs"] = int((e.clock() - 1) * 1000)
+    e.refresh(g)
+    assert not g.v2.bindings and not g.v2.active()
+
+
+def legacy_v1_binding(env, room_id, label="12345678"):
+    """A persisted desktop/binding left by a V1-only client before agentsV2 existed."""
+    return {
+        "roomId": room_id,
+        "label": label,
+        "slot": "A",
+        "state": "active",
+        "revision": 1,
+        "expiresAtMs": 4000000000000,
+        "boundHere": True,
+        "identity": ["fixture", "owner", "device"],
+        "tid": env.a,
+        "anchor": "legacy-anchor",
+        "binding": True,
+    }
+
+
+def test_v1_binding_unbind_lets_same_process_upgrade_to_v2(v2):
+    e = v2
+    g = e.g
+    api = e.api
+    with e.e.store.group_write():
+        e.e.store.group_state("desktop", "binding", legacy_v1_binding(e, e.room))
+    g = e.g = GroupClient(e.e, e.clock, immediate)
+    # A legacy V1 binding at startup pins the process to the V1 RPCs.
+    assert g.protocol == "v1" and g.binding["tid"] == e.a
+    g.command("unbind")
+    g.tick()
+    g.tick()
+    assert api.calls[-1] == {"op": "room_unbind", "roomId": e.room}
+    assert not g.binding and e.e.store.group_state("desktop", "binding") == {}
+    # The cleared V1 binding must not keep the process on V1: the next refresh re-probes.
+    assert g.protocol is None and "已解绑" in g.message
+    g.command("refresh")
+    assert g.pending[0] == "room_list" and api.calls[-1] == {"op": "room_list", "agentsV2": True}
+    for _ in range(8):
+        g.tick()
+        if g.protocol == "v2" and g.v2.server and not g.v2.queue and not g.v2.pending:
+            break
+    assert g.protocol == "v2" and g.v2.rooms == [api.room] and g.view()["protocol"] == "v2"
+    # The new binding goes through room_agent_bind, never the legacy room_bind slot.
+    tid = e.thread()
+    b = e.bind(g, tid, "C", role="评审")
+    assert b["alias"] == "C" and api.agents[b["agentId"]]["roleText"] == "评审"
+    assert b["roomId"] == e.room and b["roleText"] == "评审"
+    assert api.ops("room_agent_bind") and not api.ops("room_bind")
+    assert not [c for c in api.calls if "slot" in c or "tid" in c]
+
+
+def test_v1_binding_unbind_keeps_v1_when_probe_falls_back(env):
+    class OldRooms(Rooms):
+        def post(self, path, secret, body):
+            if "agentsV2" in body:
+                self.calls.append(body)
+                raise Problem("茶室请求被拒绝")
+            return super().post(path, secret, body)
+
+    api = env.api = OldRooms()
+    tea = env.e.tea = Tea(env.e.store, api, env.clock)
+    tea.save(api.config)
+    tea.sync()
+    with env.e.store.group_write():
+        env.e.store.group_state("desktop", "binding", legacy_v1_binding(env, "room"))
+    g = env.g = GroupClient(env.e, env.clock, immediate)
+    assert g.protocol == "v1" and g.binding["tid"] == env.a
+    g.command("unbind")
+    g.tick()
+    g.tick()
+    assert api.calls[-1] == {"op": "room_unbind", "roomId": "room"}
+    assert not g.binding and g.protocol is None and "已解绑" in g.message
+    # Refresh probes agentsV2; this V1-only server rejects the field, so the plain list is used.
+    g.command("refresh")
+    assert g.pending[0] == "room_list" and api.calls[-1] == {"op": "room_list", "agentsV2": True}
+    probe = len(api.calls) - 1
+    g.tick()
+    assert api.calls[-1] == {"op": "room_list"} and g.pending[0] == "room_list"
+    g.tick()
+    assert g.protocol == "v1" and g.rooms and not g.pending
+    # The same process can still bind the legacy slot and answer a question over V1.
+    g.command("bind", room=api.room, tid=env.a, consent=True)
+    g.tick()
+    g.tick()
+    assert g.binding and api.bindings["device"]["mode"] == "review"
+    for _ in range(3):
+        env.clock.add(4)
+        g.tick()
+        g.tick()
+    assert g.view()["phase"] == "confirm" and g.view()["events"]
+    g.command("accept", jid="question")
+    for _ in range(4):
+        env.clock.add(4)
+        g.tick()
+        g.tick()
+    assert g.view()["phase"] == "preview" and len(env.c.sent) == 1
+    g.command("accept", jid="question", text="星海")
+    for _ in range(4):
+        env.clock.add(4)
+        g.tick()
+        g.tick()
+    assert [r["status"] for r in api.results] == ["ok"]
+    assert env.a not in str(api.calls)
+    # Nothing after the single rejected probe ever carried agentsV2 or agentId.
+    after = api.calls[probe + 1 :]
+    assert all("agentsV2" not in c and "agentId" not in c for c in after)
+    assert {c["op"] for c in after} <= {"room_list", "room_bind", "room_poll", "room_result"}

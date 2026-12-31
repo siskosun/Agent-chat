@@ -112,8 +112,7 @@ class Service(QObject):
             if cmd == "tea_accept":
                 return tea.accept(e, **args)
             if cmd == "tea_revoke":
-                if self.group.binding:
-                    self.group.command("unbind")
+                self.group.unbind_all()
                 tea.revoke()
                 for room in list(e.rooms.values()):
                     if room.wire.get("mode") == "tea":
@@ -193,7 +192,7 @@ class Service(QObject):
             while not self.stopping.is_set():
                 try:
                     active = any(not r.terminal or r.cancel_pending for r in self.engine.rooms.values())
-                    active = active or self.group.binding or self.group.pending
+                    active = active or self.group.active()
                     next_sync = tea.refresh_at - time.time() if tea.config else 10
                     job = self.jobs.get(timeout=max(0.02, min(next_sync, 0.19 if active else 10)))
                 except queue.Empty:

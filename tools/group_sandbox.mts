@@ -42,6 +42,7 @@ const env = {
   WB_ROOM_BOT_OPEN_ID: "ou_bot",
   WB_ROOM_ENABLED: "true",
   WB_ROOM_EXCLUSIVE: "true",
+  WB_ROOM_AGENTS_V2: "true",
 };
 let db: any, app: any, bridge: any, dispatcher: any;
 let ids = ["dev", "qa"],
