@@ -1,4 +1,4 @@
-// Only launched in a temporary working directory by check_group.py.
+// Only launched in a temporary working directory by check_group.py and check_collaboration.py.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -10,7 +10,14 @@ import { Socket } from "node:net";
 // Wait for the parent to contain this process before any Halo imports or cluster startup.
 const lines = createInterface({ input: process.stdin });
 const input = lines[Symbol.asyncIterator]();
-assert(JSON.parse((await input.next()).value).start === true);
+const first = JSON.parse((await input.next()).value);
+assert(first.start === true);
+// collab=false is the original M09 sandbox: no collab switch, no roomSource and
+// the same call() answers byte for byte. check_collaboration.py passes true.
+const collab = first.collab === true;
+// Halo W03 gates the agentsV2 room_list probe behind a live bridge, which only
+// exists when the app is given a roomSource. collab implies a roomSource.
+const roomSource = collab || first.roomSource === true;
 const root = resolve(process.argv[2]);
 assert(process.env.GROUP_TMP === resolve(".") && root !== resolve("."));
 const load = (name: string) => import(pathToFileURL(join(root, name)).href);
@@ -24,6 +31,10 @@ globalThis.fetch = async () => {
   throw Error("network disabled");
 };
 process.env.WB_ROOM_ENABLED = "true";
+if (collab) {
+  process.env.WB_ROOM_COLLAB_V1 = "true";
+  delete process.env.WB_ROOM_AGENTS_V2;
+}
 const { cluster, port, postgresBin } = await load("ops/postgres.ts");
 process.env.WB_PG_BIN = resolve(
   postgresBin(process.platform, process.arch, undefined, root).postgres,
@@ -33,7 +44,7 @@ const { Store } = await load("packages/db/store.ts");
 const { demoState } = await load("ops/seed.ts");
 const { application } = await load("apps/server/http.ts");
 const { roomBridge } = await load("apps/worker/room-bridge.ts");
-const env = {
+const env: Record<string, string> = {
   FEISHU_APP_ID: "cli_1111111111111111",
   FEISHU_APP_SECRET: "fake",
   FEISHU_ID_FIELD: "user_id",
@@ -42,15 +53,23 @@ const env = {
   WB_ROOM_BOT_OPEN_ID: "ou_bot",
   WB_ROOM_ENABLED: "true",
   WB_ROOM_EXCLUSIVE: "true",
-  WB_ROOM_AGENTS_V2: "true",
 };
+if (collab) env.WB_ROOM_COLLAB_V1 = "true";
+else env.WB_ROOM_AGENTS_V2 = "true";
 let db: any, app: any, bridge: any, dispatcher: any;
 let ids = ["dev", "qa"],
   attempts = 0,
-  lose = false;
+  lose = false,
+  botRemoved = false,
+  denyDirect = false;
 const screen = new Map<string, string>();
+const direct: string[] = [];
+const directTo: string[] = [];
+let directDenied = 0;
 const pg = await cluster("test-group");
 const reply = (data: object) => console.log("LAB " + JSON.stringify(data));
+const ok = (data: object) => Response.json({ code: 0, data });
+const denied = () => Response.json({ code: 230002, msg: "denied" });
 try {
   const url = await pg.database("wb_run_" + Date.now());
   assert.equal(new URL(url).hostname, "127.0.0.1");
@@ -61,7 +80,22 @@ try {
   await db.init(state);
   const n = await port();
   const origin = "http://127.0.0.1:" + n;
-  app = await application({ db, origin, demo: true });
+  // demo needs roomSource for the web /rooms routes: without it they would call
+  // the real Feishu member list (and fail on the disabled network). Without a
+  // roomSource there is no bridge either, so room_list answers the V1 list.
+  app = await application({
+    db,
+    origin,
+    demo: true,
+    ...(roomSource
+      ? {
+          roomSource: {
+            tenantKey: "test",
+            listMembers: async (_chat: string) => [...ids],
+          },
+        }
+      : {}),
+  });
   await app.listen({ host: "127.0.0.1", port: n });
   bridge = roomBridge(db, "https://group.invalid", "feishu", {
     env,
@@ -74,9 +108,17 @@ try {
         close() {},
       };
     },
-    async call(_: string, body: any) {
-      const ok = (data: object) => Response.json({ code: 0, data });
-      if (!body)
+    // Halo main calls three different endpoints through this hook. Route by
+    // path: a body alone no longer means a group send (inChat and sendDirect
+    // carry or omit bodies differently).
+    async call(path: string, body: any) {
+      if (path.includes("/members/is_in_chat?") || path.endsWith("/is_in_chat?")) {
+        assert(!body, "is_in_chat 不带请求体");
+        if (botRemoved) return ok({ is_in_chat: false });
+        return ok({ is_in_chat: true });
+      }
+      if (path.includes("/members?")) {
+        assert(!body, "成员列表不带请求体");
         return ok({
           items: ids.map((member_id) => ({
             member_id,
@@ -84,7 +126,31 @@ try {
           })),
           has_more: false,
         });
+      }
+      if (path === "/open-apis/im/v1/messages?receive_id_type=user_id") {
+        // Minimal private notice (B08). Never mixed into the group screen.
+        assert(body && body.msg_type === "text", "私聊只发文本");
+        const text = JSON.parse(body.content).text;
+        if (denyDirect) {
+          directDenied++;
+          return denied();
+        }
+        assert(
+          directDenied === 0,
+          "私聊已被拒绝后不得再次向 user_id 发信",
+        );
+        direct.push(text);
+        directTo.push(body.receive_id);
+        return ok({ message_id: "direct-" + body.uuid });
+      }
+      assert.equal(
+        path,
+        "/open-apis/im/v1/messages?receive_id_type=chat_id",
+        "未知的飞书路径 " + path,
+      );
+      assert(body, "群发信缺少请求体");
       assert.equal(body.receive_id, "oc_test");
+      assert.equal(body.msg_type, "text");
       attempts++;
       const text = JSON.parse(body.content).text;
       if (screen.has(body.uuid)) assert.equal(screen.get(body.uuid), text);
@@ -111,9 +177,14 @@ try {
       id = randomUUID(),
       members,
       lost,
+      parent,
+      botRemoved: removed,
+      denyDirect: deny,
     } = JSON.parse(line);
     if (members) ids = members;
     if (lost) lose = true;
+    if (removed !== undefined) botRemoved = removed === true;
+    if (deny !== undefined) denyDirect = deny === true;
     if (text)
       await dispatcher.invoke(
         {
@@ -135,6 +206,7 @@ try {
               message_type: "text",
               message_id: id,
               create_time: String(Date.now()),
+              ...(parent ? { parent_id: parent, root_id: parent } : { parent_id: "" }),
               content: JSON.stringify({ text: "@_user_1 " + text }),
               mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" } }],
             },
@@ -149,10 +221,32 @@ try {
       SELECT (SELECT count(*)::int FROM room_job WHERE state IN ('pending','claimed')) jobs,
              (SELECT count(*)::int FROM room_outbox WHERE state='pending') outgoing,
              (SELECT count(*)::int FROM room_inbox WHERE state='pending') incoming,
+             (SELECT count(*)::int FROM room_outbox
+                WHERE state NOT IN ('delivered','cancelled') OR needs_check) "outboxOpen",
+             (SELECT count(*)::int FROM room_outbox WHERE needs_check) "needsCheck",
              (SELECT count(*)::int FROM room_event WHERE kind='answer') answers,
              (SELECT row_to_json(r) FROM (SELECT state,revision,remaining,reopen_required FROM room
-                WHERE state!='ended') r) room`);
-    reply({ ...snapshot, screen: [...screen.values()], attempts });
+                WHERE state!='ended') r) room,
+             (SELECT count(*)::int FROM room_job) "jobsTotal",
+             (SELECT row_to_json(r) FROM (SELECT id::text,mode,rounds,total_turns,state,terminal,
+                next_turn,requester_uid FROM room_request
+                ORDER BY created_at DESC,id DESC LIMIT 1) r) request,
+             (SELECT coalesce(json_agg(row_to_json(r) ORDER BY owner_uid),'[]'::json)
+                FROM (SELECT id::text,owner_uid,state,public_seq FROM room_invitation) r) invitations,
+             (SELECT row_to_json(r) FROM (SELECT id::text,title,state FROM room_topic
+                WHERE state='active' ORDER BY created_at NULLS LAST,id LIMIT 1) r) topic,
+             (SELECT row_to_json(r) FROM (SELECT e.state,e.mode,e.rounds,e.targets,e.proposer_uid,
+                (SELECT count(*)::int FROM room_entry_outbox o WHERE o.state='pending') pending,
+                (SELECT count(*)::int FROM room_entry_outbox o WHERE o.needs_check) needs_check
+                FROM room_entry e ORDER BY e.created_at DESC,e.message_id DESC LIMIT 1) r) entry`);
+    reply({
+      ...snapshot,
+      screen: [...screen.values()],
+      attempts,
+      direct: [...direct],
+      directTo: [...directTo],
+      directDenied,
+    });
   }
 } finally {
   try {

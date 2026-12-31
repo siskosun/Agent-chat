@@ -1,5 +1,63 @@
 # 验证记录
 
+## v0.6 首个可用版本（B10）离线验收
+
+范围：只用合成飞书事件、两个 Fake Codex、两个员工设备（另加一名旁观者）、隔离的临时 PostgreSQL 与真实 Halo HTTP 服务；不连接真实飞书、真实 Codex 或任何外网，不发实群消息，也不调用真实模型。脚本为 `tools/check_collaboration.py`（本单新增）。**本记录不构成试点放行**：真实群、真实 Codex、两台实体电脑、权限与断网演练均为待现场。
+
+版本：Agent-chat 改动基于 `bb60b28`（本单工作区改动，合并后以合并提交为准）；Halo `fa04bbf`（只读验收源，未改 Halo 任何文件）。
+
+前置：Node.js 22.13 或更高（本机 v22.23.4）、`py -3.12`（3.12.10，断言开启）、Halo 检出内 `npm ci` 已完成并含 `node_modules/tsx/dist/loader.mjs` 与 `@embedded-postgres/windows-x64`、星环 `py -3.12 -m pip install -r requirements-build.txt`。从星环 worktree 根目录执行，环境变量 `TEAHOUSE_SOURCE` 指向 Halo 检出；PG 沙箱串行运行，不要并发启动两个沙箱。旧 `docs/VERIFICATION.md` 中的 M09/M10 命令（`python`）在本机需改写为 `py -3.12`。
+
+```powershell
+$env:TEAHOUSE_SOURCE = (Resolve-Path ../halo-acceptance).Path
+py -3.12 tools/check_collaboration.py   # 退出 0
+py -3.12 tools/check_collaboration.py   # 退出 0（跨进程重复可复现）
+py -3.12 tools/check_group.py           # 退出 0（一期回归）
+py -3.12 tools/check_group.py           # 退出 0
+py -3.12 tools/check_group.py --check-timeout   # 预期退出 1，含预期超时文案
+py -3.12 tools/check_group_ui.py        # 退出 0
+py -3.12 tools/check_tea.py             # 退出 0
+py -3.12 -m pytest                      # 与基线一致
+```
+
+命令与预期计数：
+
+| 命令 | 预期输出与退出码 |
+|---|---|
+| `py -3.12 tools/check_collaboration.py` | 每组打印「B10 检查 …」并逐条比对群内可见消息序列；每遍 G1–G8 的 Fake 调用依次为 1、2、1、4、6、2、0、0（每遍共 16 次），群消息依次为 6、8、3、8、8、4、3、2（每遍共 42 条）；两组循环（`for run in (1, 2)`）后打印「通过：B10 首版协作 8 组 × 2 遍；普通聊天/进度 0 次，单问 1，双人独立 2，人工提案→AI 点评 1，两人两轮 4，补充/打断/暂停恢复 6，断线 2，撤权 0，回执不明 0；临时库与进程已回收」，退出 0 |
+| `py -3.12 tools/check_group.py` | 「通过：一期群消息 29 条，确认回答 7 条，剩余任务 0」与「通过：agentsV2 群消息 13 条，…」，退出 0；一期输出含一次 `room reject unavailable` |
+| `py -3.12 tools/check_group.py --check-timeout` | 退出码 1，含「预期超时，已确认临时库退出、目录移除、对照库仍可查询」 |
+| `py -3.12 tools/check_group_ui.py`、`py -3.12 tools/check_tea.py`、`py -3.12 -m pytest` | 退出 0；本单不改这些覆盖代码，作为回归执行 |
+
+脚本内部：每组独占一次 `sandbox(collab=True)`（独立 PG 集群/库、独立临时目录、独立 Node 进程、独立 Vault）；沙箱退出后再断言该端口拒绝连接、临时目录已删除、Node 退出码 0 且回执 `{"closed": true}`（G9）；`group_sandbox.mts` 保留仅回环连接与禁用 `fetch` 的禁网断言，并保留 `receive_id === "oc_test"`、`msg_type === "text"` 与私聊 `receive_id_type=user_id` 分流断言。
+
+覆盖场景（每组末尾均核对 `jobs==0`、`outgoing==0`、`incoming==0`、期望 Fake 调用数，`screen` 与期望序列逐条相等，`Fake.sent` 总次数，且「私密哨兵」/线程编号/草稿/其他成员答复不进入写出、模型输入、群与私聊）：
+
+| 组 | 场景 | 关键断言 |
+|---|---|---|
+| G1 | 普通聊天与反例事件零派发、无房进度；先人工手写、后单问（1 次 Fake） | 反例事件见 `tools/group_events.json` 的 `collab.ignored`（闲聊、手打 @、非白名单群、机器人回声、私聊）均 0 派发 0 私聊；提案/确认回执固定文案与材料预览；确认后 1 个房间、`independent` 2 次、2 条 pending 邀请、0 任务、仅两条最小私聊提示且按 uid 发给两位参与者；`todo_save` 草稿只在 Vault，不进群、不进私聊；手写答复只出现在公开时间线（`GET /rooms/:id/events`），不推送群、不调用模型；进度文案「已回答 1/2 次…」；林澄交本机 Agent 的输入含冻结材料与问题、不含陈屿答复与草稿；答复以「【B · Codex】」公开一次，`independent_done`，进度「已完成（2/2）」 |
+| G2 | 三人群点名；旁观者仅见获准内容；两人独立各 1 次（2 次 Fake）；同房另一条请求拒绝反例 | 无点名默认句得固定提示「请点名两位参与者…」；点名句仅 dev、qa 有邀请；旁观者 `ops` 的网页 `/rooms/:id/invitations`、`/rooms/:id/events` 返回 404 空体、`/rooms` 无该房、`room_list(agentsV2:true)` 无该房、`room_inbox` 报 `Problem`；隐私串扫描不含 roomId/topicId/邀请号/uid/tid；两条 Agent 输入互不含对方草稿与答复；同房第二条请求确认后林澄 `decline` 只把自己邀请置 `declined`，不产生新任务/新生成/新答复，已公开答复与进度（0/2 等待 1 人）不变 |
+| G3 | 人工提案 → AI 点评（chain，点评 1 次） | `chain`、2 次；陈屿手写答复 0 模型，只记时间线；林澄点评输入含已送达提案正文，不含草稿、未送达文本；公开顺序 陈屿 → 林澄；`chain_done` |
+| G4 | 两人两轮讨论（discuss，2 人 × 2 轮，4 次 Fake） | `discuss`、2 轮、4 次；第 N 次输入含冻结材料、问题原句与本主题已送达的全部答复，不含后续与本轮并列文本；中途进度「已回答 2/4 次，等待 2 人…」且不调用模型；公开顺序 陈屿、林澄、陈屿、林澄；`rounds_completed`，进度「已完成（4/4）…不再派发」 |
+| G5 | 先后追加两条、主动打断、暂停与恢复（6 次 Fake） | append 两条写入公开时间线、房间修订不变、在途生成不中止、不新增任务/生成（Halo fa04bbf 语义）；打断使旧任务作废、修订 +1、同槽派发新 jobId，新输入含两条追加、不含旧稿，该槽只公开一次新答复；林澄完成第一条；同房另起一条后林澄（普通成员）暂停：房间 `paused`、修订 +1、未提交任务取消、无新任务，两人 `todo_decide` 被本地拒绝「房间已暂停或已结束，暂停期间不提交」且不写出 `room_decide`，不新增生成；房主陈屿继续后从原槽位以新 jobId 重发一次，旧稿不外发，请求 `total_turns` 仍为 2、最终 `independent_done`，答复不重复 |
+| G6 | 断线（2 次 Fake） | 设备离线时 `todo_decide(useAgent)` 不写出、退避等待、不生成，恢复在线后以同一 `requestId` 提交一次（只出现一次 `room_decide`，只建一个任务）；预览后确认时掉线：请求不达服务端、无任务台账、无新生成，恢复后本机预览仍在，重新确认后按同一任务编号只公开一次；另一设备离线期间无新派发、不生成，恢复后各答一次，`independent_done`；全部 `room_result` 共用同一任务编号 |
+| G7 | 撤权（0 次 Fake） | `POST /duet/revoke` 后设备 `tea.sync()` 连接失效、本地无可用绑定、待办操作被拒「请先连接星环茶室」；Halo 因授权失效把房间暂停并在群内推送「授权失效，已暂停」，请求 `paused`；林澄（普通成员）待办被本地拒绝且不写出；零新任务、零新答复、零生成 |
+| G8 | 回执不明后重启核对（0 次 Fake） | 陈屿先手写答复；林澄手写 `todo_decide(reply)` 时 `Inspect.lose = "room_decide"`：服务端已应用（`answers` +1、公开时间线 1 条 `answer`、邀请 `done`），客户端台账与发布状态为 `unknown`、提示「提交结果未确认…」、不自动换号；丢弃旧客户端、同一 Vault 新建 `GroupClient` 并刷新后按原 `requestId` 核对：台账 `settled`，全部 `room_decide` 共用同一提交编号，公开答复恰出现一次；`outboxOpen`/`needsCheck`/`outgoing` 为 0，群内可见消息未被改写，待办结清 |
+
+控制动作的通道：Halo `fa04bbf` 的飞书群入口只有「一起看看」的发起、确认、取消、进度（`packages/db/room-entry.ts`）。`补充/打断/暂停/继续` 属于同一 CTRL 控制服务（`packages/db/room-controls.ts`），脚本经网页入口 `POST /rooms/:id/controls`（`apps/server/room-web.ts`，请求体 `{agentsV2: true, collabV1: true, control: {roomId, topicId, requestId, expectedRevision, action, text?}}`）调用：陈屿（发起人/房主）可 `append`/`interrupt`/`resume`，林澄（普通成员）可 `pause`。这不是实群命令，脚本与本文均不把它冒充实群控制。据 `fa04bbf` 实测：这些控制记录写入公开时间线（`GET /rooms/:id/events`，kind 为 `append`/`interrupt`/`pause`/`resume`），**不推送飞书群**；群内可见消息只有发起/确认/进度等固定回执、Agent 答复（`【别名 · Codex】`）以及授权失效时的「授权失效，已暂停」。手写答复同理只进公开时间线。与计划的出入按实测断言并在此标明：① append 不递增 `room.revision`（打断/暂停/继续才 +1）；② 人工答复与各控制动作不出现在群消息里；③ chain 点评输入只注入已送达的上游答复（不含冻结材料与问题）；④ independent 请求按目标顺序推进，林澄须在陈屿答复之后才可提交；⑤ G8 让陈屿先手写答复后再测林澄丢回执；⑥ 设备离线判定依赖服务端 45 秒未见，离线场景按客户端实际行为（退避、不写出、不生成、恢复后按原编号只生效一次）断言，固定拒绝提示由 G6 的待办不可用提示与 G7 的撤权路径覆盖。
+
+「已模拟／待现场」：
+
+| 已离线模拟（本机、合成数据） | 待现场核实 |
+|---|---|
+| 飞书群消息事件（含白名单群、私聊、机器人回声、非白名单群过滤）、群回执与私聊最小提示文案 | 真实飞书应用、真实群成员名单与目录核验、机器人被移出时的停发 |
+| 两个 Fake Codex：领取、预览、提交、各场景的模型调用次数与输入内容 | 真实 Codex 桌面端与真实模型输出质量、额度与延迟 |
+| 同一 PG 实例上的两名员工设备与一名旁观者；断线、回执丢失、重启、撤权、暂停恢复 | 两台实体电脑、真实网络切换与重连、桌面端界面操作 |
+| 网页 `/rooms/:id/controls` 的控制动作与公开时间线 | 网页/桌面端实际用户操作与权限界面、真实群内的控制入口（当前无群内控制命令） |
+| 临时库、端口、临时目录与 Node 进程的回收 | Windows 安装包、服务部署、系统级权限与网络策略 |
+
+回退步骤：撤掉 `tools/check_collaboration.py`、`tools/group_events.json` 的 `collab` 段、`tools/group_sandbox.mts` 的 `collab` 分支与 `call` 按 path 分流改动、`tools/check_group.py` 的 `sandbox()` 透传参数与 suite_v2 的最小适配，并移除本节记录；保留一期回归（`check_group.py` 的 29 条群消息 / 7 条确认回答）与本期已脱敏报告。Halo 侧关闭 `WB_ROOM_COLLAB_V1` 与 `WB_ROOM_ENABLED` 即退回旧行为；本单不涉及数据库迁移或历史数据清理。**本记录不构成试点放行**，放行状态见 [双机试点手册](GROUP-PILOT.md) 的放行记录。
+
 ## M10 试点前离线复验
 
 Windows，星环 37a843f，Halo ad7d3a1（M08），本机 codex-cli 0.162.1。按下节配置已构建的 Halo 路径后，两次执行 `py -3.12 tools/check_group.py` 均退出 0，每次群消息 24 条、确认回答 5 条、剩余任务 0，均出现预期的 `room reject unavailable`。未调用真实 CLI。部署与实群待核实，按[双机试点手册](GROUP-PILOT.md)另记现场版本及结果。
