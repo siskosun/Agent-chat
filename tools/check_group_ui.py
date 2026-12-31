@@ -10,9 +10,9 @@ from pathlib import Path
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 sys.path[:0] = [".", "tests"]
 from conftest import Fake
-from PySide6.QtCore import QPoint, QTimer
+from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox
-from test_group_client import Rooms
+from test_group_client import AgentsAPI, Rooms, V2_ID, make_job
 
 from xinghuan.common import Offline, Problem
 from xinghuan.service import Service
@@ -237,7 +237,463 @@ def verify_offline(home):
         assert not service.worker.is_alive()
 
 
+def click_message(label, seen=None, expect=None):
+    """Click a button on the next modal QMessageBox; optionally record its text."""
+    done = []
+
+    def drive():
+        dlg = app.activeModalWidget()
+        if not isinstance(dlg, QMessageBox):
+            QTimer.singleShot(30, drive)
+            return
+        try:
+            if seen is not None:
+                seen.append(dlg.text())
+            buttons = [b.text() for b in dlg.buttons()]
+            if expect is not None:
+                assert expect in buttons, buttons
+            next(b for b in dlg.buttons() if b.text() == label).click()
+            done.append(True)
+        except Exception as exc:  # noqa: BLE001 - forward failures out of the Qt callback
+            done.append(exc)
+            dlg.reject()
+
+    QTimer.singleShot(50, drive)
+    return done
+
+
+def choose_thread(tid, seen=None):
+    """Drive the real Picker dialog (QDialog.exec) and pick the row with tid."""
+    done = []
+
+    def drive():
+        dlg = app.activeModalWidget()
+        if not dlg or not hasattr(dlg, "list") or not dlg.list.count():
+            QTimer.singleShot(40, drive)
+            return
+        try:
+            rows = [
+                dlg.list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(dlg.list.count())
+            ]
+            if seen is not None:
+                seen.append(([r["id"] for r in rows], dlg.excluded, dlg.state.text()))
+            idx = next((i for i, r in enumerate(rows) if r["id"] == tid), None)
+            if idx is None:
+                dlg.reject()
+            else:
+                dlg.list.setCurrentRow(idx)
+                dlg.ok.click()
+            done.append(True)
+        except Exception as exc:  # noqa: BLE001
+            done.append(exc)
+            dlg.reject()
+
+    QTimer.singleShot(50, drive)
+    return done
+
+
+def assert_inside(page, widgets):
+    for widget in widgets:
+        assert widget.isVisible(), widget
+        corner = widget.mapTo(page, QPoint(0, 0))
+        assert corner.x() >= 0 and corner.y() >= 0, widget
+        assert corner.x() + widget.width() <= page.width(), (
+            widget,
+            corner,
+            widget.width(),
+            page.width(),
+        )
+        assert corner.y() + widget.height() <= page.height(), (
+            widget,
+            corner,
+            widget.height(),
+            page.height(),
+        )
+
+
+def verify_v2(home):
+    """agentsV2: A and C on one employee/device, B on another; selection, unbind, narrow width."""
+    api = AgentsAPI()
+    api.add_device("qa", "device-b", "s-b")
+    for name, secret in (("owner", "test"), ("b", "s-b")):
+        vault = Vault(home / name)
+        vault.device(api.config(secret))
+        vault.close()
+    client = Fake()
+    tids = list(client.tids)
+    fb = Fake()
+    service = Service(home / "owner", client, api)
+    other = Service(home / "b", fb, api)
+    win = Main(service, False)
+    win_b = Main(other, False)
+    try:
+        win.show()
+        wait(lambda: win.tea.groupbtn.isVisible())
+        win.tea.groupbtn.click()
+        page = win.tea.group
+        page.refresh.click()
+        wait(
+            lambda: (service.last_group or {}).get("protocol") == "v2"
+            and page.v2rooms.count() == 1
+            and page.agents.isVisible()
+            and not page.state.get("busy")
+        )
+        # V2 layout replaces the V1 form; the V1 controls are untouched when protocol is V1.
+        for widget in (
+            page.agents,
+            page.refresh,
+            page.bindinginfo,
+            page.v2rooms,
+            page.v2alias,
+            page.v2role,
+            page.v2pick,
+            page.v2consent,
+            page.v2auto,
+            page.v2bind,
+        ):
+            assert widget.isVisible(), widget
+        for widget in (page.rooms, page.pick, page.consent, page.auto, page.bind, page.modebar):
+            assert not widget.isVisible(), widget
+        assert page.agents.count() == 0 and page.refresh.isEnabled()
+        assert "12345678" in page.v2rooms.currentText() and "进行中" in page.v2rooms.currentText()
+        assert "到期" in page.v2rooms.currentText()
+        assert [page.v2alias.itemText(i) for i in range(page.v2alias.count())] == list("ABCDEF")
+        assert not page.unbind.isEnabled() and not page.modebtn.isEnabled()
+
+        def summary(key):
+            return next(
+                (a for a in (service.last_group or {}).get("agents", []) if a["key"] == key), {}
+            )
+
+        # Bind A on the first dedicated thread, with a separate confirmation dialog.
+        seen_pick = []
+        choose_thread(tids[0], seen_pick)
+        page.v2pick.click()
+        assert seen_pick and seen_pick[0][0] == tids and seen_pick[0][1] == 0
+        page.v2alias.setCurrentText("A")
+        page.v2role.setText("设计")
+        page.v2consent.setChecked(True)
+        outcome = click_message("确认单独绑定", expect="确认单独绑定")
+        page.v2bind.click()
+        wait(
+            lambda: page.agents.count() == 1
+            and "12345678 · A · 设计" in page.agents.currentText()
+            and not page.state.get("busy")
+        )
+        assert outcome == [True]
+        agent_a = next(a["agentId"] for a in api.agents.values() if a["alias"] == "A")
+        key_a = f"{V2_ID}/{agent_a}"
+        assert api.agents[agent_a]["uid"] == "owner" and api.agents[agent_a]["device"] == "device"
+        assert api.ops("room_agent_bind") == [
+            {
+                "op": "room_agent_bind",
+                "roomId": V2_ID,
+                "agentsV2": True,
+                "alias": "A",
+                "roleText": "设计",
+                "consent": True,
+                "mode": "review",
+            }
+        ]
+        assert "本机已绑定" in page.agents.currentText() and "到期" in page.agents.currentText()
+        assert page.v2role.text() == "" and not page.v2consent.isChecked() and page.v2tid is None
+        assert "A" not in [page.v2alias.itemText(i) for i in range(page.v2alias.count())]
+        assert page.modebar.isVisible() and page.modebtn.isEnabled() and page.unbind.isEnabled()
+        assert "当前模式：逐条确认" in page.modeinfo.text()
+        assert "12345678" in page.modeinfo.text() and "· A" in page.modeinfo.text()
+        assert "设计" in page.bindinginfo.text() and "本机已绑定" in page.bindinginfo.text()
+        assert "房间进行中" in page.bindinginfo.text() and "到期" in page.bindinginfo.text()
+
+        # Bind C on the same client: the picker hides A's thread, alias A is no longer offered.
+        seen_pick = []
+        choose_thread(tids[1], seen_pick)
+        page.v2pick.click()
+        assert seen_pick, "picker never opened"
+        assert seen_pick[0][0] == [tids[1]] and seen_pick[0][1] == 1, seen_pick
+        assert "已隐藏 1 条占用的会话" in seen_pick[0][2]
+        page.v2alias.setCurrentText("C")
+        page.v2role.setText("评审")
+        page.v2consent.setChecked(True)
+        outcome = click_message("确认单独绑定")
+        page.v2bind.click()
+        wait(
+            lambda: page.agents.count() == 2
+            and not page.state.get("busy")
+            and any(a["alias"] == "C" for a in (service.last_group or {}).get("agents", []))
+        )
+        agent_c = next(a["agentId"] for a in api.agents.values() if a["alias"] == "C")
+        key_c = f"{V2_ID}/{agent_c}"
+        wait(
+            lambda: (service.last_group or {}).get("selected") == key_c
+            and "· C · 评审" in page.agents.currentText()
+        )
+        assert outcome == [True]
+        assert api.agents[agent_a]["uid"] == api.agents[agent_c]["uid"] == "owner"
+        assert api.agents[agent_a]["device"] == api.agents[agent_c]["device"] == "device"
+        assert len(api.ops("room_agent_bind")) == 2
+        assert api.ops("room_agent_bind")[-1] == {
+            "op": "room_agent_bind",
+            "roomId": V2_ID,
+            "agentsV2": True,
+            "alias": "C",
+            "roleText": "评审",
+            "consent": True,
+            "mode": "review",
+        }
+        assert [page.agents.itemText(i) for i in range(page.agents.count())] == [
+            page.agents.itemText(0),
+            page.agents.itemText(1),
+        ]
+        assert "· A · 设计" in page.agents.itemText(0) and "· C · 评审" in page.agents.itemText(1)
+        assert [page.v2alias.itemText(i) for i in range(page.v2alias.count())] == ["B", "D", "E", "F"]
+
+        # Two independent jobs: each binding renders only its own events, jid and draft.
+        job_a = make_job(api, agent_a, text="给方案取名")
+        job_c = make_job(api, agent_c, text="检查方案")
+        wait(
+            lambda: summary(key_a).get("phase") == "confirm"
+            and summary(key_c).get("phase") == "confirm"
+            and page.jid == job_c["jobId"]
+            and page.accept.isEnabled()
+        )
+        assert "检查方案" in page.events.toPlainText() and "给方案取名" not in page.events.toPlainText()
+        assert "12345678 · C · 逐条确认" in page.status.text()
+        assert "已绑定为 C" in page.status.text() or "请确认入队" in page.status.text()
+        assert not page.editor.isVisible()
+
+        page.agents.setCurrentIndex(page.agents.findData(key_a))
+        wait(lambda: page.jid == job_a["jobId"] and page.state.get("selected") == key_a and page.accept.isEnabled())
+        assert "给方案取名" in page.events.toPlainText() and "检查方案" not in page.events.toPlainText()
+        assert "12345678 · A · 逐条确认" in page.status.text()
+        assert "绑定：12345678 · A" in page.modeinfo.text()
+        assert "设计" in page.bindinginfo.text() and "本机已绑定" in page.bindinginfo.text()
+        assert not page.editor.isVisible() and page.editor.toPlainText() == ""
+
+        page.agents.setCurrentIndex(page.agents.findData(key_c))
+        wait(lambda: page.jid == job_c["jobId"] and page.state.get("selected") == key_c and page.accept.isEnabled())
+        assert "检查方案" in page.events.toPlainText() and "给方案取名" not in page.events.toPlainText()
+        page.accept.click()
+        wait(
+            lambda: page.state.get("phase") == "preview"
+            and page.editor.isVisible()
+            and page.accept.text() == "确认公开发送"
+            and page.editor.toPlainText()
+        )
+        draft_c = page.editor.toPlainText()
+        assert "检查方案" in page.events.toPlainText() and "给方案取名" not in page.events.toPlainText()
+        assert len(client.sent) == 1 and client.sent[0][0] == tids[1]
+
+        # Switching to A must not show C's events, draft or editor contents.
+        page.agents.setCurrentIndex(page.agents.findData(key_a))
+        wait(lambda: page.jid == job_a["jobId"] and page.state.get("selected") == key_a)
+        assert page.editor.toPlainText() == "" and not page.editor.isVisible()
+        assert "给方案取名" in page.events.toPlainText() and "检查方案" not in page.events.toPlainText()
+        assert draft_c not in page.events.toPlainText()
+        page.agents.setCurrentIndex(page.agents.findData(key_c))
+        wait(lambda: page.jid == job_c["jobId"] and page.editor.isVisible())
+        assert page.editor.toPlainText() == draft_c
+        assert "检查方案" in page.events.toPlainText() and "给方案取名" not in page.events.toPlainText()
+
+        # Unbind C only: its pending draft never leaves; A stays listed and keeps working.
+        page.unbind.click()
+        wait(
+            lambda: page.agents.count() == 1
+            and (service.last_group or {}).get("selected") == key_a
+            and "· A · 设计" in page.agents.currentText()
+            and summary(key_a).get("phase") is None
+            and page.jid is None
+            and page.events.toPlainText() == ""
+        )
+        assert "· C ·" not in page.agents.itemText(0)
+        assert agent_c not in api.agents and agent_a in api.agents
+        assert not api.results() and len(client.sent) == 1
+        assert list(service.group.v2.bindings) == [key_a]
+        assert "已暂停" in page.status.text()
+        first_unbind = max(i for i, c in enumerate(api.calls) if c["op"] == "room_agent_unbind")
+        assert api.calls[first_unbind] == {
+            "op": "room_agent_unbind",
+            "roomId": V2_ID,
+            "agentsV2": True,
+            "agentId": agent_c,
+        }
+        assert all(
+            c.get("agentId") == agent_c and c["op"] == "room_agent_unbind"
+            for c in api.calls[first_unbind:]
+            if c.get("agentId") == agent_c or c["op"] == "room_result"
+        )
+        assert page.modebtn.isEnabled() and page.unbind.isEnabled()
+
+        # Refresh shows the paused room and frees alias C again; the host resumes; A finishes a task.
+        page.refresh.click()
+        wait(
+            lambda: summary(key_a).get("roomState") == "paused"
+            and "房间暂停" in page.bindinginfo.text()
+        )
+        assert "C" in [page.v2alias.itemText(i) for i in range(page.v2alias.count())]
+        api.room.update(state="active")
+        job_next = make_job(api, agent_a, text="恢复后给方案定名")
+        wait(
+            lambda: summary(key_a).get("phase") == "confirm"
+            and page.jid == job_next["jobId"]
+            and page.accept.isEnabled()
+        )
+        assert "恢复后给方案定名" in page.events.toPlainText()
+        assert "检查方案" not in page.events.toPlainText()
+        page.accept.click()
+        wait(lambda: page.editor.isVisible() and page.editor.toPlainText())
+        page.editor.setPlainText("定名方案")
+        page.accept.click()
+        wait(lambda: len(api.results(agent=agent_a)) == 1 and not page.state.get("phase"))
+        assert api.results() == [
+            {
+                "op": "room_result",
+                "roomId": V2_ID,
+                "agentsV2": True,
+                "agentId": agent_a,
+                "jobId": job_next["jobId"],
+                "revision": api.room["revision"],
+                "status": "ok",
+                "text": "定名方案",
+            }
+        ]
+        assert len(client.sent) == 2 and client.sent[-1][0] == tids[0]
+
+        # Mode switch copy tells the truth about the server pausing the room and keeps roleText.
+        wait(lambda: page.modebtn.isEnabled())
+        seen = []
+        outcome = click_message("取消", seen=seen, expect="确认切换为自动讨论")
+        page.modebtn.click()
+        wait(lambda: outcome)
+        assert outcome == [True] and len(seen) == 1
+        assert "服务器将暂停本房，由房主在群内继续" in seen[0]
+        assert "不会暂停房间" not in seen[0] and "不影响对方" not in seen[0]
+        assert page.state.get("mode") == "review" and api.room["state"] == "active"
+        outcome = click_message("确认切换为自动讨论", expect="确认切换为自动讨论")
+        page.modebtn.click()
+        wait(
+            lambda: page.state.get("mode") == "auto"
+            and not page.state.get("switching")
+            and not page.state.get("busy")
+            and page.modebtn.text() == "切回逐条确认"
+        )
+        assert outcome == [True]
+        assert "暂停本房" in page.status.text() and "房主" in page.status.text()
+        assert [c for c in api.ops("room_agent_bind")][-1] == {
+            "op": "room_agent_bind",
+            "roomId": V2_ID,
+            "agentsV2": True,
+            "agentId": agent_a,
+            "alias": "A",
+            "roleText": "设计",
+            "consent": True,
+            "mode": "auto",
+        }
+        assert api.agents[agent_a]["mode"] == "auto" and api.agents[agent_a]["roleText"] == "设计"
+        assert api.room["state"] == "paused"
+        page.modebtn.click()
+        wait(
+            lambda: page.state.get("mode") == "review"
+            and not page.state.get("switching")
+            and not page.state.get("busy")
+            and page.modebtn.text() == "切换为自动讨论"
+        )
+        assert [c for c in api.ops("room_agent_bind")][-1]["mode"] == "review"
+        assert [c for c in api.ops("room_agent_bind")][-1]["roleText"] == "设计"
+        assert api.agents[agent_a]["roleText"] == "设计" and api.room["state"] == "paused"
+        # The host resumes the room in the group before the next task; revision is unchanged.
+        api.room.update(state="active")
+
+        # A second device (B) sees and binds only its own agent; A's page never shows B.
+        win_b.show()
+        wait(lambda: win_b.tea.groupbtn.isVisible())
+        win_b.tea.groupbtn.click()
+        page_b = win_b.tea.group
+        page_b.refresh.click()
+        wait(
+            lambda: (other.last_group or {}).get("protocol") == "v2"
+            and page_b.v2rooms.count() == 1
+            and not page_b.state.get("busy")
+        )
+        assert page_b.agents.count() == 0
+        seen_pick = []
+        choose_thread(fb.tids[0], seen_pick)
+        page_b.v2pick.click()
+        assert seen_pick and seen_pick[0][0] == list(fb.tids) and seen_pick[0][1] == 0
+        page_b.v2alias.setCurrentText("B")
+        page_b.v2role.setText("记录")
+        page_b.v2consent.setChecked(True)
+        outcome = click_message("确认单独绑定")
+        page_b.v2bind.click()
+        wait(
+            lambda: page_b.agents.count() == 1
+            and "· B · 记录" in page_b.agents.currentText()
+            and not page_b.state.get("busy")
+        )
+        assert outcome == [True]
+        agent_b = next(a["agentId"] for a in api.agents.values() if a["alias"] == "B")
+        assert api.agents[agent_b]["uid"] == "qa" and api.agents[agent_b]["device"] == "device-b"
+        assert "绑定：12345678 · B" in page_b.modeinfo.text()
+
+        page.refresh.click()
+        wait(lambda: (service.last_group or {}).get("protocol") == "v2" and not page.state.get("busy"))
+        wait(lambda: all(a["alias"] != "B" for a in (service.last_group or {}).get("agents", [])))
+        assert page.agents.count() == 1 and "· A · 设计" in page.agents.currentText()
+        assert "· B ·" not in page.agents.currentText()
+        job_b = make_job(api, agent_b, text="B 的问题")
+        wait(
+            lambda: page_b.state.get("phase") == "confirm"
+            and page_b.jid == job_b["jobId"]
+            and "B 的问题" in page_b.events.toPlainText()
+        )
+        for _ in range(12):
+            app.processEvents()
+            time.sleep(0.05)
+        assert page.state.get("jid") != job_b["jobId"]
+        assert "B 的问题" not in page.events.toPlainText()
+        assert summary(key_a).get("phase") is None
+        assert [r["agentId"] for r in api.results()] == [agent_a]
+
+        # Narrow and default widths: every V2 control stays visible and inside the page.
+        page.resize(480, 610)
+        app.processEvents()
+        widgets = [
+            page.agents,
+            page.refresh,
+            page.bindinginfo,
+            page.v2form,
+            page.v2role,
+            page.v2pick,
+            page.v2consent,
+            page.v2auto,
+            page.v2bind,
+            page.modeinfo,
+            page.modebtn,
+            page.status,
+            page.events,
+            page.unbind,
+            page.cancel,
+            page.accept,
+        ]
+        assert page.width() == 480, page.width()
+        assert_inside(page, widgets)
+        page.resize(565, 610)
+        app.processEvents()
+        assert page.width() == 565, page.width()
+        assert_inside(page, widgets)
+        print("PASS agentsV2 layout, A/C same device, picker occupancy, no cross-display, unbind C keeps A")
+        print("PASS agentsV2 paused-room copy, role kept on mode switch, device B isolated, 480/565 bounds")
+    finally:
+        for w, svc in ((win_b, other), (win, service)):
+            try:
+                w.shutdown()
+            except Exception:  # noqa: BLE001 - keep tearing down the other window
+                pass
+            svc.worker.join(8)
+            assert not svc.worker.is_alive()
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         verify(Path(tmp))
         verify_offline(Path(tmp) / "offline")
+        verify_v2(Path(tmp) / "v2")

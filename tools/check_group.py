@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -245,6 +246,320 @@ class Device:
         assert self.results == before + [text], self.group.message
 
 
+
+class V2Device:
+    """One employee device with one Vault and several dedicated Codex threads for agentsV2."""
+
+    def __init__(self, origin, path, stack, uid, name, threads):
+        self.uid = uid
+        self.clock = Clock()
+        self.fake = Fake()
+        self.fake.tids = []
+        self.fake.data = {}
+        self.tids = []
+        for label in threads:
+            tid = str(uuid.uuid4())
+            self.fake.tids.append(tid)
+            self.fake.data[tid] = [
+                {
+                    "id": str(uuid.uuid4()),
+                    "status": "completed",
+                    "items": [{"type": "agentMessage", "text": "私密哨兵-" + label}],
+                }
+            ]
+            self.tids.append(tid)
+        self.api = Inspect(origin)
+        store = Vault(path / name, plain)
+        stack.callback(store.close)
+        stack.callback(self.fake.close)
+        self.engine = Engine(store, self.fake, self.clock)
+        self.engine.tea = Tea(store, self.api, self.clock)
+        self.browser = Browser(origin, uid)
+        self.browser.approve(self.engine.tea)
+        self.group = GroupClient(self.engine, self.clock, immediate)
+
+    def restart(self):
+        # Simulates a local process restart: only the Vault survives.
+        self.group = GroupClient(self.engine, self.clock, immediate)
+        return self.group
+
+    def refresh(self):
+        g = self.group
+        g.command("refresh")
+        for _ in range(8):
+            g.tick()
+            v = g.v2
+            if g.protocol == "v2" and v and v.rooms and v.server and not v.queue and not v.pending:
+                break
+        assert g.protocol == "v2" and g.v2.rooms, g.message
+        return g.v2.rooms
+
+    def binding(self, tid):
+        g = self.group
+        return next((b for b in (g.v2.bindings.values() if g.v2 else []) if b["tid"] == tid), None)
+
+    def bind(self, room_id, alias, tid, role, auto=False):
+        g = self.group
+        room = next(r for r in g.v2.rooms if r["roomId"] == room_id)
+        g.command("bind", room=room, alias=alias, roleText=role, tid=tid, consent=True, auto=auto)
+        for _ in range(8):
+            g.tick()
+            if not g.v2.busy() and not g.v2.pending:
+                break
+        b = self.binding(tid)
+        assert b and b.get("agentId") and b["alias"] == alias and b.get("roleText") == role, (
+            g.view()["message"]
+        )
+        return b
+
+    def poll(self, n=1):
+        for _ in range(n):
+            self.clock.add(4)
+            for _ in range(6):
+                self.group.tick()
+
+    def results(self, agent=None, op="room_result"):
+        return [
+            w
+            for w in self.api.writes
+            if w.get("op") == op and (agent is None or w.get("agentId") == agent)
+        ]
+
+    def wait_next(self, tid, n=12):
+        for _ in range(n):
+            b = self.binding(tid)
+            if b and b.get("job") and b.get("phase") == "confirm":
+                return b
+            self.poll()
+        b = self.binding(tid)
+        raise AssertionError((tid, b and b.get("phase"), self.group.view()["message"]))
+
+    def draft(self, tid, output, *must, forbid=()):
+        b = self.binding(tid)
+        assert b and b.get("job") and b["phase"] == "confirm", (
+            b and b.get("phase"),
+            self.group.view()["message"],
+        )
+        self.fake.output = output
+        before = len(self.fake.sent)
+        self.group.command("accept", jid=b["job"]["jobId"], agentId=b["agentId"])
+        for _ in range(12):
+            self.poll()
+            b = self.binding(tid)
+            if b and b.get("phase") == "preview":
+                break
+        assert b and b.get("phase") == "preview" and b.get("draft"), self.group.view()["message"]
+        assert len(self.fake.sent) == before + 1 and self.fake.sent[-1][0] == tid
+        prompt = self.fake.sent[-1][1]
+        for text in must:
+            assert text in prompt, ("缺少指定公开上下文", text)
+        for text in forbid:
+            assert text not in prompt, ("串入其他绑定上下文", text)
+        assert output in b["draft"]
+        return b["draft"]
+
+    def submit(self, tid, text, n=12):
+        b = self.binding(tid)
+        job_id = b["job"]["jobId"]
+        before = len(self.results(b["agentId"]))
+        self.group.command("accept", jid=job_id, text=text, agentId=b["agentId"])
+        for _ in range(n):
+            self.poll()
+            if len(self.results(b["agentId"])) > before:
+                break
+        got = self.results(b["agentId"])
+        assert len(got) == before + 1 and got[-1]["text"] == text and got[-1]["jobId"] == job_id, (
+            self.group.view()["message"]
+        )
+        self.poll(2)
+        assert self.binding(tid).get("phase") is None
+        return got[-1]
+
+
+def suite_v2(origin, call, path, stack):
+    """agentsV2: A and C on one employee device, B on another; restart, revoke C, keep A."""
+    expected = []
+    deadline = None
+
+    def step(name):
+        nonlocal deadline
+        if deadline and time.monotonic() > deadline:
+            raise TimeoutError("上一步骤超时")
+        deadline = time.monotonic() + 25
+        print("V2 检查", name, flush=True)
+
+    def tick(text=None, **fields):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("步骤超时")
+        data = call(dict(text=text, **fields), left)
+        assert "私密哨兵" not in str(data)
+        return data
+
+    def show(message, text=None, **fields):
+        if message:
+            expected.append(message)
+        state = tick(text, **fields)
+        while state["incoming"]:
+            state = tick()
+        assert state["screen"] == expected, "群内可见消息或顺序不符"
+        return state
+
+    step("开房、另一设备加入与 V2 绑定")
+    dev = V2Device(origin, path, stack, "dev", "v2-dev", ["A", "C"])
+    qa = V2Device(origin, path, stack, "qa", "v2-qa", ["B"])
+    tid_a, tid_c = dev.tids
+    tid_b = qa.tids[0]
+    start = tick("开房")
+    notice = start["screen"][-1]
+    assert re.fullmatch("已开房 .{8}，你是 A", notice) and notice.startswith("已开房 ")
+    expected.append(notice)
+    assert start["screen"] == expected
+    show("已加入 B", "加入", uid="qa")
+    (room,) = dev.refresh()
+    room_id = room["roomId"]
+    assert notice == "已开房 " + room["label"] + "，你是 A"
+    b_a = dev.bind(room_id, "A", tid_a, "设计")
+    b_c = dev.bind(room_id, "C", tid_c, "评审")
+    assert b_a["agentId"] != b_c["agentId"]
+    (room_b,) = qa.refresh()
+    assert room_b["roomId"] == room_id
+    b_b = qa.bind(room_id, "B", tid_b, "记录")
+    agent_a, agent_c, agent_b = b_a["agentId"], b_c["agentId"], b_b["agentId"]
+    assert b_a["identity"] == b_c["identity"] and b_b["identity"] != b_a["identity"]
+
+    step("A、C 各自独立领取、草稿与回群")
+    dev.poll()
+    show("已点名 A", "A 给方案取名")
+    first = dev.wait_next(tid_a)
+    assert first["job"]["slot"] == "A" and first["job"]["agentId"] == agent_a
+    assert first["job"]["roleText"] == "设计"
+    assert dev.binding(tid_c).get("job") is None and not dev.fake.sent
+    dev.draft(tid_a, "A 初稿", "给方案取名", "参与者 A", '"role":"设计"', forbid=("检查方案",))
+    dev.submit(tid_a, "A 初稿")
+    show("【A · Codex】\nA 初稿")
+    assert dev.binding(tid_a).get("phase") is None and dev.binding(tid_c).get("job") is None
+
+    dev.poll()
+    show("已点名 C", "C 检查方案")
+    second = dev.wait_next(tid_c)
+    assert second["job"]["slot"] == "C" and second["job"]["agentId"] == agent_c
+    assert second["job"]["roleText"] == "评审"
+    assert dev.binding(tid_a).get("job") is None
+    dev.draft(tid_c, "C 初稿", "检查方案", "参与者 C", '"role":"评审"', forbid=("给方案取名",))
+    dev.submit(tid_c, "C 初稿")
+    state = show("【C · Codex】\nC 初稿")
+    assert state["jobs"] == 0
+    results = dev.results()
+    assert [(r["agentId"], r["text"], r["status"]) for r in results] == [
+        (agent_a, "A 初稿", "ok"),
+        (agent_c, "C 初稿", "ok"),
+    ]
+
+    step("A 待发草稿、本机重启与撤销 C")
+    dev.poll()
+    show("已点名 A", "A 复核展台")
+    third = dev.wait_next(tid_a)
+    job2 = third["job"]["jobId"]
+    draft = dev.draft(tid_a, "A 待发草稿", "复核展台", "参与者 A", forbid=("检查方案", "C 初稿"))
+    assert dev.binding(tid_c).get("job") is None and not dev.binding(tid_c).get("draft")
+    anchors = {b["key"]: b["anchor"] for b in dev.group.v2.bindings.values()}
+    sent_before = len(dev.fake.sent)
+    dev.restart()
+    assert dev.group.protocol == "v2"
+    assert set(dev.group.v2.bindings) == {b_a["key"], b_c["key"]}
+    assert {b["key"]: b["anchor"] for b in dev.group.v2.bindings.values()} == anchors
+    assert dev.binding(tid_a)["phase"] == "preview" and dev.binding(tid_a)["draft"] == draft
+    assert dev.binding(tid_a)["tid"] == tid_a and dev.binding(tid_c)["tid"] == tid_c
+    dev.poll(2)
+    assert dev.binding(tid_a)["phase"] == "preview" and len(dev.fake.sent) == sent_before
+
+    dev.group.command("unbind", agentId=agent_c)
+    dev.poll(3)
+    assert b_c["key"] not in dev.group.v2.bindings and b_a["key"] in dev.group.v2.bindings
+    kept = dev.binding(tid_a)
+    assert kept and kept["tid"] == tid_a and kept["roleText"] == "设计" and kept["agentId"] == agent_a
+    assert kept.get("phase") is None and len(dev.fake.sent) == sent_before
+    assert not [r for r in dev.results() if r["jobId"] == job2]
+    assert len(dev.results(agent_c)) == 1  # only C's earlier confirmed answer; the held draft never left
+    paused = show("已暂停")
+    assert paused["jobs"] == 0
+    dev.restart()
+    assert set(dev.group.v2.bindings) == {b_a["key"]}
+    assert dev.binding(tid_a)["tid"] == tid_a and dev.binding(tid_a)["agentId"] == agent_a
+
+    step("继续后 A 仍可工作，B 在另一设备独立")
+    dev.poll()
+    show("已继续", "继续")
+    show("已点名 A", "A 恢复定名")
+    dev.wait_next(tid_a)
+    dev.draft(tid_a, "A 定名", "恢复定名", "参与者 A", forbid=("检查方案", "C 初稿"))
+    dev.submit(tid_a, "A 定名")
+    state = show("【A · Codex】\nA 定名")
+    assert state["jobs"] == 0
+    assert [(r["agentId"], r["text"]) for r in dev.results()] == [
+        (agent_a, "A 初稿"),
+        (agent_c, "C 初稿"),
+        (agent_a, "A 定名"),
+    ]
+    assert len(dev.results(agent_c)) == 1
+
+    qa.poll(2)
+    dev.poll()
+    show("已点名 B", "B 排除说明")
+    qa.wait_next(tid_b)
+    dev.poll(2)
+    assert dev.binding(tid_a).get("job") is None and dev.binding(tid_a).get("phase") is None
+    qa.draft(tid_b, "B 结论", "排除说明", "参与者 B", '"role":"记录"', forbid=("恢复定名", "检查方案"))
+    qa.submit(tid_b, "B 结论")
+    state = show("【B · Codex】\nB 结论")
+    assert state["jobs"] == state["outgoing"] == 0 and state["answers"] == 4
+    assert [(r["agentId"], r["text"], r["status"]) for r in qa.results()] == [
+        (agent_b, "B 结论", "ok")
+    ]
+    assert not [w for w in dev.api.writes if w.get("agentId") == agent_b]
+    assert not [w for w in qa.api.writes if w.get("agentId") in (agent_a, agent_c)]
+
+    step("协议与边界")
+    v2_ops = {
+        "room_list",
+        "room_agents",
+        "room_agent_bind",
+        "room_agent_poll",
+        "room_agent_unbind",
+        "room_result",
+    }
+    for device in (dev, qa):
+        writes = device.api.writes
+        room_writes = [w for w in writes if w["op"].startswith("room")]
+        assert room_writes and all(w["op"] in v2_ops for w in room_writes)
+        assert all(w.get("agentsV2") is True for w in room_writes)
+        for w in room_writes:
+            if w["op"] != "room_list":
+                assert w.get("roomId")
+            if w["op"] in ("room_agent_poll", "room_agent_unbind", "room_result"):
+                assert "slot" not in w and "consent" not in w and w.get("agentId")
+            if w["op"] == "room_agent_bind":
+                assert w["consent"] is True and w["alias"] in "ABCDEF" and w["mode"] == "review"
+        assert "私密哨兵" not in str((writes, device.fake.sent))
+        assert "A 待发草稿" not in str(writes)
+        for tid in device.tids:
+            assert tid not in json.dumps(writes)
+    assert [w["alias"] for w in dev.results(op="room_agent_bind")] == ["A", "C"]
+    assert all("agentId" not in w for w in dev.results(op="room_agent_bind"))
+    assert [w["alias"] for w in qa.results(op="room_agent_bind")] == ["B"]
+    assert [w["agentId"] for w in dev.results(op="room_agent_unbind")] == [agent_c]
+    ok_results = dev.results()
+    assert [w["text"] for w in ok_results] == ["A 初稿", "C 初稿", "A 定名"]
+    assert all(
+        w["status"] == "ok" and w["agentsV2"] is True and w["roomId"] == room_id
+        for w in ok_results
+    )
+    assert len(expected) >= 14
+    assert time.monotonic() <= deadline, "步骤超时"
+    return len(expected)
+
+
 def suite(origin, call, path, stack, events):
     expected = []
 
@@ -431,4 +746,7 @@ if __name__ == "__main__":
     events = json.loads((HERE / "group_events.json").read_text("utf8"))
     with sandbox() as (origin, call, path), ExitStack() as stack:
         total = suite(origin, call, path, stack, events)
-    print(f"通过：群消息 {total} 条，确认回答 7 条，剩余任务 0")
+    print(f"通过：一期群消息 {total} 条，确认回答 7 条，剩余任务 0")
+    with sandbox() as (origin, call, path), ExitStack() as stack:
+        total_v2 = suite_v2(origin, call, path, stack)
+    print(f"通过：agentsV2 群消息 {total_v2} 条，A/C 同设备、B 另一设备，重启与撤销 C 已核对")
