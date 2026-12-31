@@ -23,6 +23,33 @@ AVAIL_TEXT = {
     None: "可用性未知",
 }
 
+TODO_STATE_TEXT = {
+    "pending": "待回复",
+    "later": "已暂缓",
+    "accepted": "已交 Agent",
+    "declined": "已拒发",
+    "withdrawn": "已撤回",
+    "done": "已公开",
+    "expired": "已过期",
+}
+
+TODO_PHASE_TEXT = {
+    "sending": "提交中",
+    "unknown": "结果待核对",
+    "published": "已公开发送",
+    "submitted": "已交 Agent 等待结果",
+    "staged": "草稿已暂存",
+    "rejected": "未提交",
+    "linked": "已关联本轮",
+}
+
+TODO_RECEIPT_TEXT = {
+    "checking": "待送达或回执不明，正在核对（不会重复发送）",
+    "unsubmitted": "原提交未入库",
+    "delivered": "已送达",
+    "invalid": "原回执已失效，请核对公开记录",
+}
+
 
 def _topic_short(a):
     """First 8 characters of a topic UUID for local display only; never sent anywhere."""
@@ -146,6 +173,48 @@ class GroupPage(QDialog):
         topic_actions.addStretch()
         topic_actions.addWidget(self.topicswitch)
         layout.addLayout(topic_actions)
+        # B05 private todos; hidden unless agentsV2 + collabV1 + bound (+ enabled for the box).
+        self.inboxtoggle = btn("开启本房待办", self.todo_toggle, "link", h=30)
+        layout.addWidget(self.inboxtoggle)
+        self.inboxbox = QWidget()
+        inbox_layout = box(self.inboxbox, pad=0, gap=5)
+        self.inboxcombo = QComboBox()
+        self.inboxcombo.setMinimumHeight(32)
+        self.inboxcombo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.inboxcombo.setMinimumContentsLength(12)
+        inbox_layout.addWidget(self.inboxcombo)
+        self.inboxinfo = label("", 12, GRAY, 500, True)
+        inbox_layout.addWidget(self.inboxinfo)
+        self.inboxedit = QPlainTextEdit()
+        self.inboxedit.setFixedHeight(52)
+        self.inboxedit.setPlaceholderText("待办草稿（仅本机保存，确认后才公开发送）")
+        inbox_layout.addWidget(self.inboxedit)
+        inbox_line = row()
+        self.inboxsave = btn("保存草稿（暂存）", self.todo_save, h=32)
+        self.inboxagent = btn("交由本机 Agent 代答", self.todo_agent, h=32)
+        inbox_line.addWidget(self.inboxsave)
+        inbox_line.addWidget(self.inboxagent)
+        inbox_line.addStretch()
+        inbox_layout.addLayout(inbox_line)
+        send_line = row()
+        self.inboxsend = btn("确认公开发送", self.todo_send, "primary", h=32)
+        self.inboxlater = btn("暂缓", self.todo_later, "link", h=30)
+        self.inboxdecline = btn("拒发", self.todo_decline, "link", h=30)
+        self.inboxwithdraw = btn("撤回", self.todo_withdraw, "link", h=30)
+        self.inboxcheck = btn("核对原提交", self.todo_reconcile, "link", h=30)
+        send_line.addWidget(self.inboxsend)
+        send_line.addStretch()
+        send_line.addWidget(self.inboxlater)
+        send_line.addWidget(self.inboxdecline)
+        send_line.addWidget(self.inboxwithdraw)
+        send_line.addWidget(self.inboxcheck)
+        inbox_layout.addLayout(send_line)
+        self.inboxauto = QCheckBox("仅一次自动")
+        self.inboxauto.setToolTip("仅对本条待办下一次由本机 Agent 生成的草稿自动公开发送一次；重启、要求变化、暂停或拒发后失效")
+        inbox_layout.addWidget(self.inboxauto)
+        layout.addWidget(self.inboxbox)
+        self.inboxtoggle.setVisible(False)
+        self.inboxbox.setVisible(False)
         self.status = label("", 14, GRAY, 500, True)
         self.events = QPlainTextEdit()
         self.events.setReadOnly(True)
@@ -180,6 +249,12 @@ class GroupPage(QDialog):
         self.agents.currentIndexChanged.connect(self.pick_agent)
         self.v2rooms.currentIndexChanged.connect(self.v2_room_changed)
         self.topiccombo.currentIndexChanged.connect(self.topic_choice_changed)
+        self.inboxcombo.currentIndexChanged.connect(self.inbox_choice_changed)
+        self.inboxedit.textChanged.connect(self._inbox_changed)
+        self.inboxauto.toggled.connect(self.todo_auto_toggled)
+        self.inbox_sig = None
+        self.inbox_key = None
+        self.inbox_dirty = False
         self.previous = None
         self.v2previous = None
         self.v2rooms_sig = None
@@ -820,6 +895,7 @@ class GroupPage(QDialog):
             w.setVisible(bound and not needs)
             w.setEnabled(ready)
         self._render_topic(state, bound, collab, busy, rows)
+        self._render_inbox(state, bound, collab, busy)
         mode = "自动讨论" if state.get("auto") else "逐条确认"
         prefix = f"{state['label']} · {state['alias']} · {mode}  " if bound else ""
         message = {
@@ -829,6 +905,322 @@ class GroupPage(QDialog):
             "preview": "请核对公开回复",
         }.get(phase, "等待群内点名" if bound else "请刷新房间")
         self.status.setText(prefix + (state.get("message") or message) + self._session_suffix(state))
+
+    # -- private todos (B05) ---------------------------------------------------
+
+    def _todo_fields(self):
+        state = self.state or {}
+        return {"roomId": state.get("roomId"), "agentId": state.get("agentId")}
+
+    def _todo_current(self):
+        state = self.state or {}
+        todos = (state.get("inbox") or {}).get("todos") or []
+        todo_id = self.inboxcombo.currentData() if self.inboxcombo.count() else None
+        return next((t for t in todos if t["todoId"] == todo_id), None)
+
+    def _inbox_blocked(self, state=None):
+        state = self.state if state is None else state
+        state = state or {}
+        return bool(
+            state.get("busy")
+            or state.get("stopping")
+            or state.get("halted")
+            or state.get("pending")
+        )
+
+    def _inbox_changed(self, *args):
+        if self.filling or getattr(self, "inbox_loading", False):
+            return
+        self.inbox_dirty = True
+        if (self.state or {}).get("protocol") == "v2":
+            self._inbox_buttons(self._inbox_blocked())
+
+    def _inbox_text(self, state, bar, todo):
+        if todo is None:
+            return "本房暂未读取到本人待办；草稿只保存在本机，确认后才公开发送。"
+        lines = []
+        topic = todo.get("topicShort") or ""
+        if todo.get("question"):
+            lines.append("原题：" + todo["question"])
+        else:
+            lines.append(f"原题未在本机缓存，请在星环网页或群内查看公开提问（话题 {topic}）")
+        label = state.get("label") or ""
+        alias = state.get("alias") or ""
+        if todo.get("target") == "agent":
+            who = todo.get("targetAlias") or "已选本机 Agent"
+            lines.append(f"目标：本机 Agent {who} 代答（需已绑定本话题且在线）")
+        else:
+            lines.append(f"目标：本人（{label} · {alias}）公开发言")
+        lines.append(
+            f"可见人：本房间全部成员（公开发言）；若房间启用群同步，同一正文会出现在绑定的飞书群（{label}）"
+        )
+        parts = [f"待办 {todo.get('short') or ''}", f"状态：{TODO_STATE_TEXT.get(todo.get('state'), todo.get('state') or '')}"]
+        parts.append(f"版本 v{todo.get('revision')}")
+        if todo.get("expiresAtMs"):
+            parts.append(f"期限 {_until(todo['expiresAtMs'])}")
+        if todo.get("phase"):
+            parts.append("阶段：" + TODO_PHASE_TEXT.get(todo["phase"], todo["phase"]))
+        if todo.get("publicSeq") is not None:
+            parts.append(f"公开 seq {todo['publicSeq']}")
+        lines.append(" · ".join(parts))
+        draft = todo.get("draft") or {}
+        if draft.get("stagedUntilMs"):
+            lines.append(f"暂存至 {_until(draft['stagedUntilMs'])}（不晚于房间与授权到期）")
+        if todo.get("stale"):
+            seqs = "、".join(str(s) for s in (todo.get("missing") or []))
+            lines.append(
+                f"草稿未含最新追加/替换（seq {seqs}），可继续按原稿确认或清除后重做"
+                if seqs
+                else "要求已变化，请核对后重新确认（重新保存草稿即按新版本确认）"
+            )
+        if todo.get("receipt"):
+            lines.append("回执：" + TODO_RECEIPT_TEXT.get(todo["receipt"], todo["receipt"]))
+        if bar.get("notice"):
+            lines.append(bar["notice"])
+        if not bar.get("available", True):
+            lines.append("服务端未启用待办能力或房间不可用，待办已暂停")
+        if todo.get("state") in ("declined", "withdrawn", "expired"):
+            lines.append("该待办已结束，本机草稿已清除")
+        return "\n".join(lines)
+
+    def _inbox_buttons(self, blocked):
+        state = self.state or {}
+        bar = state.get("inbox") or {}
+        todo = self._todo_current()
+        actions = list((todo or {}).get("actions") or [])
+        online = (
+            state.get("availability") == "online"
+            and not state.get("gated")
+            and not state.get("stopped")
+        )
+        can = bool(
+            todo is not None
+            and not blocked
+            and bar.get("available", True)
+            and not bar.get("paused")
+            and bar.get("state") == "active"
+            and online
+        )
+        draft = (todo or {}).get("draft") or {}
+        text = self.inboxedit.toPlainText().strip()
+        self.inboxedit.setReadOnly(bool(blocked) or "reply" not in actions)
+        self.inboxsave.setEnabled(bool(todo is not None and "reply" in actions and not blocked))
+        self.inboxagent.setEnabled(bool(can and "useAgent" in actions))
+        self.inboxsend.setEnabled(
+            bool(can and "reply" in actions and not (todo or {}).get("stale") and (text or draft.get("text")))
+        )
+        self.inboxlater.setEnabled(bool(can and "later" in actions))
+        self.inboxdecline.setEnabled(bool(can and "decline" in actions))
+        self.inboxwithdraw.setEnabled(bool(can and "withdraw" in actions))
+        self.inboxcheck.setEnabled(
+            bool(
+                todo is not None
+                and not blocked
+                and bar.get("available", True)
+                and todo.get("state") not in ("declined", "withdrawn", "expired", "done")
+            )
+        )
+        self.inboxauto.blockSignals(True)
+        self.inboxauto.setChecked(bool((todo or {}).get("autoOnce")))
+        self.inboxauto.blockSignals(False)
+        self.inboxauto.setEnabled(bool(can and "useAgent" in actions))
+
+    def _render_inbox(self, state, bound, collab, busy):
+        bar = state.get("inbox") or {}
+        show = bool(bound and collab and state.get("selected") and state.get("label"))
+        enabled = bool(bar.get("enabled"))
+        self.inboxtoggle.setVisible(show)
+        if not show:
+            self.inboxbox.setVisible(False)
+            self.inbox_sig = None
+            self.inbox_key = None
+            return
+        blocked = busy or bool(state.get("stopping")) or bool(state.get("halted")) or bool(state.get("pending"))
+        self.inboxtoggle.setText("关闭本房待办" if enabled else "开启本房待办")
+        self.inboxtoggle.setEnabled(not blocked)
+        self.inboxbox.setVisible(enabled)
+        if not enabled:
+            self.inbox_sig = None
+            self.inbox_key = None
+            return
+        todos = bar.get("todos") or []
+        sig = (
+            state.get("selected"),
+            bar.get("selected"),
+            bar.get("notice"),
+            bar.get("available"),
+            bar.get("paused"),
+            tuple(
+                (
+                    t["todoId"],
+                    t["state"],
+                    t["revision"],
+                    t.get("phase"),
+                    t.get("publicSeq"),
+                    t.get("stale"),
+                    tuple(t.get("missing") or []),
+                    t.get("autoOnce"),
+                    t.get("receipt"),
+                    t.get("target"),
+                    t.get("targetAlias"),
+                    bool(t.get("draft")),
+                    (t.get("draft") or {}).get("origin"),
+                    (t.get("draft") or {}).get("stagedUntilMs"),
+                    (t.get("draft") or {}).get("text"),
+                )
+                for t in todos
+            ),
+        )
+        if sig != self.inbox_sig:
+            self.inbox_sig = sig
+            self.inbox_loading = True
+            try:
+                self.inboxcombo.clear()
+                for i, t in enumerate(todos):
+                    text = (
+                        f"待办 {i + 1}/{len(todos)} · "
+                        f"{TODO_STATE_TEXT.get(t['state'], t['state'])} · 话题 {t.get('topicShort') or ''}"
+                    )
+                    self.inboxcombo.addItem(text, t["todoId"])
+                    self.inboxcombo.setItemData(
+                        self.inboxcombo.count() - 1, text, Qt.ItemDataRole.ToolTipRole
+                    )
+                idx = next(
+                    (i for i, t in enumerate(todos) if t["todoId"] == bar.get("selected")), -1
+                )
+                if idx < 0 and todos:
+                    idx = 0
+                if idx >= 0:
+                    self.inboxcombo.setCurrentIndex(idx)
+            finally:
+                self.inbox_loading = False
+        self.inboxcombo.setEnabled(not blocked and len(todos) > 0)
+        todo = self._todo_current()
+        self.inboxinfo.setText(self._inbox_text(state, bar, todo))
+        key = (
+            state.get("selected"),
+            todo["todoId"] if todo else None,
+            todo.get("revision") if todo else None,
+        )
+        if key != self.inbox_key:
+            self.inbox_key = key
+            self.inbox_dirty = False
+            self._inbox_buttons(blocked)
+            self.inbox_loading = True
+            try:
+                self.inboxedit.setPlainText(((todo or {}).get("draft") or {}).get("text", ""))
+            finally:
+                self.inbox_loading = False
+        self._inbox_buttons(blocked)
+
+    def inbox_choice_changed(self, index):
+        if self.filling or getattr(self, "inbox_loading", False):
+            return
+        if (self.state or {}).get("protocol") != "v2":
+            return
+        todo_id = self.inboxcombo.currentData()
+        if todo_id and todo_id != ((self.state or {}).get("inbox") or {}).get("selected"):
+            self.ask("todo_select", todoId=todo_id, **self._todo_fields())
+
+    def todo_toggle(self):
+        state = self.state or {}
+        bar = state.get("inbox") or {}
+        if not (state.get("selected") and state.get("label") and state.get("collab")):
+            return
+        self.ask("todo_enable", on=not bar.get("enabled"), **self._todo_fields())
+
+    def todo_save(self):
+        todo = self._todo_current()
+        if not todo:
+            return
+        self.inbox_dirty = False
+        self.ask(
+            "todo_save",
+            todoId=todo["todoId"],
+            text=self.inboxedit.toPlainText(),
+            **self._todo_fields(),
+        )
+
+    def todo_agent(self):
+        todo = self._todo_current()
+        if not todo:
+            return
+        state = self.state or {}
+        self.ask(
+            "todo_decide",
+            todoId=todo["todoId"],
+            action="useAgent",
+            rev=todo["revision"],
+            agentId=state.get("agentId"),
+            **self._todo_fields(),
+        )
+
+    def todo_send(self):
+        todo = self._todo_current()
+        if not todo:
+            return
+        self.ask(
+            "todo_decide",
+            todoId=todo["todoId"],
+            action="reply",
+            rev=todo["revision"],
+            text=self.inboxedit.toPlainText(),
+            **self._todo_fields(),
+        )
+
+    def _todo_decide(self, action):
+        todo = self._todo_current()
+        if not todo:
+            return
+        self.ask(
+            "todo_decide",
+            todoId=todo["todoId"],
+            action=action,
+            rev=todo["revision"],
+            **self._todo_fields(),
+        )
+
+    def todo_later(self):
+        self._todo_decide("later")
+
+    def todo_decline(self):
+        self._todo_decide("decline")
+
+    def todo_withdraw(self):
+        self._todo_decide("withdraw")
+
+    def todo_reconcile(self):
+        todo = self._todo_current()
+        if not todo:
+            return
+        self.ask("todo_reconcile", todoId=todo["todoId"], **self._todo_fields())
+
+    def todo_auto_toggled(self, checked):
+        if self.filling or getattr(self, "inbox_loading", False):
+            return
+        todo = self._todo_current()
+        if not todo:
+            return
+        if checked:
+            if not confirm(
+                self,
+                "确认仅一次自动",
+                "将只对本条待办下一次由本机 Agent 生成的草稿自动公开发送一次。\n\n"
+                "仅本机本次运行有效：重启、要求变化、暂停、打断或拒发后自动失效；"
+                "手动草稿永不自动发送。",
+                "确认仅一次自动",
+            ):
+                self._inbox_buttons(self._inbox_blocked())
+                return
+            self.ask(
+                "todo_auto",
+                todoId=todo["todoId"],
+                on=True,
+                confirm=True,
+                **self._todo_fields(),
+            )
+            return
+        self.ask("todo_auto", todoId=todo["todoId"], on=False, **self._todo_fields())
 
     def render(self, state):
         self.state = state
@@ -849,8 +1241,12 @@ class GroupPage(QDialog):
             self.topicpick,
             self.topicnew,
             self.topicswitch,
+            self.inboxtoggle,
+            self.inboxbox,
         ):
             w.setVisible(False)
+        self.inbox_sig = None
+        self.inbox_key = None
         for w in (self.events, self.accept, self.cancel, self.unbind):
             w.setVisible(True)
         self.unbind.setText("解绑")

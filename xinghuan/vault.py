@@ -93,6 +93,12 @@ class Vault:
         check(record["id"] == identity, "群任务记录不一致")
         return record["value"]
 
+    def group_drop(self, kind, key):
+        """Delete one sealed group record by its lookup digest inside a transaction."""
+        index = hashlib.sha256(pack([kind, key])).digest()
+        check(self.db.in_transaction, "群任务状态需在事务内保存")
+        self.db.execute("DELETE FROM group_turns WHERE id=?", (index,))
+
     def put(self, r):
         payload = self.codec(pack(r.plain()))
         with self.db:

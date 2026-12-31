@@ -8,7 +8,7 @@ from xinghuan.core import WAIT_LIMIT, Engine
 from xinghuan.group_client import GroupClient, reserved
 from xinghuan.group_turn import Reason
 from xinghuan.service import Service
-from xinghuan.tea import Disconnected, Tea
+from xinghuan.tea import Disconnected, Gone, Tea
 from xinghuan.vault import Vault
 
 
@@ -1398,6 +1398,20 @@ class AgentsAPI:
         },
         "room_agent_poll": {"op", "roomId", "agentsV2", "agentId", "collabV1"},
         "room_agent_unbind": {"op", "roomId", "agentsV2", "agentId"},
+        "room_inbox": {"op", "roomId", "agentsV2", "collabV1"},
+        "room_decide": {
+            "op",
+            "roomId",
+            "agentsV2",
+            "collabV1",
+            "inviteId",
+            "requestId",
+            "expectedRevision",
+            "action",
+            "text",
+            "agentId",
+        },
+        "room_receipt": {"op", "roomId", "agentsV2", "collabV1", "jobId"},
         "room_result": {
             "op",
             "roomId",
@@ -1447,6 +1461,16 @@ class AgentsAPI:
         self.collab = False
         self.collab_jobs = set()
         self.unavailable_topics = set()
+        # B05 private todos: opt-in state machine; None keeps the server double inert.
+        self.inbox = None
+        self.inbox_enabled = True
+        self.todos = {}
+        self.decisions = {}
+        self.receipts = {}
+        self.job_seqs = {}
+        self.lose_decide = False
+        self.force_code = None
+        self.tamper = None
 
     def config(self, secret="test"):
         return dict(self.devices[secret])
@@ -1476,6 +1500,152 @@ class AgentsAPI:
             if c["op"] == "room_result" and (agent is None or c["agentId"] == agent)
         ]
 
+    def add_todo(self, topic_id, state="pending", owner="owner", revision=1, expires=None):
+        """Register one PrivateTodo owned by `owner` in the current room."""
+        todo_id = "22345678-1234-4123-a123-%012d" % (len(self.todos) + 1)
+        actions = {
+            "pending": ["reply", "useAgent", "later", "decline", "withdraw"],
+            "later": ["reply", "useAgent", "decline", "withdraw"],
+            "accepted": ["reply", "useAgent", "withdraw"],
+        }.get(state, [])
+        todo = {
+            "todoId": todo_id,
+            "roomId": self.room["roomId"],
+            "topicId": topic_id,
+            "requestId": "r" + "0" * 31,
+            "ownerUid": owner,
+            "state": state,
+            "revision": revision,
+            "expiresAtMs": 4000000000000 if expires is None else expires,
+            "actions": list(actions),
+        }
+        self.todos[todo_id] = todo
+        return todo
+
+    @staticmethod
+    def _todo_state(todo, state):
+        todo["state"] = state
+        todo["revision"] += 1
+        todo["actions"] = list(
+            {
+                "pending": ["reply", "useAgent", "later", "decline", "withdraw"],
+                "later": ["reply", "useAgent", "decline", "withdraw"],
+                "accepted": ["reply", "useAgent", "withdraw"],
+            }.get(state, [])
+        )
+
+    def _inbox_call(self, op, me, body):
+        retry = {
+            "ok": "none",
+            "replayed": "none",
+            "denied": "none",
+            "closed": "none",
+            "expired": "none",
+            "invalid": "none",
+            "conflict": "new_request_after_change",
+            "stale_revision": "new_request_after_change",
+            "uncertain": "reconcile_receipt",
+        }
+        if not self.inbox_enabled or self.room["state"] == "ended":
+            raise Gone("未找到当前邀请，可能已到期")
+        if op == "room_inbox":
+            return {
+                "invitations": [
+                    deepcopy(t)
+                    for t in self.todos.values()
+                    if t["ownerUid"] == me["uid"]
+                    and t["roomId"] == body["roomId"]
+                    and t["state"] != "done"
+                ],
+                "waiting": None,
+            }
+        if op == "room_receipt":
+            job_id = body["jobId"]
+            state = self.receipts.get(job_id, "delivered")
+            out = {"jobId": job_id, "state": state}
+            if state == "delivered":
+                out["seq"] = self.job_seqs.setdefault(job_id, len(self.job_seqs) + 1)
+            return out
+        todo = self.todos.get(body["inviteId"])
+        if todo is None or todo["ownerUid"] != me["uid"] or todo["roomId"] != body["roomId"]:
+            raise Gone("未找到当前邀请，可能已到期")
+        digest = str(
+            (
+                body.get("inviteId"),
+                body.get("requestId"),
+                body.get("expectedRevision"),
+                body.get("action"),
+                body.get("text"),
+                body.get("agentId"),
+            )
+        )
+
+        def result(code, seq=None):
+            out = {
+                "requestId": body["requestId"],
+                "roomId": todo["roomId"],
+                "topicId": todo["topicId"],
+                "code": code,
+                "revision": todo["revision"],
+                "retry": retry[code],
+            }
+            if seq is not None:
+                out["seq"] = seq
+            return out
+
+        def answer(out):
+            payload = {"result": out, "invitation": deepcopy(todo)}
+            if self.tamper is not None:
+                payload = self.tamper(payload)
+            return payload
+
+        key = (me["uid"], body["requestId"])
+        if key in self.decisions:
+            first, first_result = self.decisions[key]
+            if first == digest:
+                replay = dict(first_result, code="replayed", retry="none")
+                return answer(replay)
+            return answer(result("conflict"))
+        if self.force_code is not None:
+            # One-shot scripted answer without executing or recording the decision.
+            code, self.force_code = self.force_code, None
+            return answer(result(code))
+        if body["expectedRevision"] != todo["revision"]:
+            return answer(result("stale_revision"))
+        if body["action"] not in todo["actions"]:
+            return answer(result("denied"))
+        if self.room["state"] != "active":
+            return answer(result("closed"))
+        action = body["action"]
+        seq = None
+        if action == "reply":
+            if not isinstance(body.get("text"), str) or not body["text"].strip():
+                raise Problem("茶室请求被拒绝")
+            if "agentId" in body:
+                raise Problem("茶室请求被拒绝")
+            self.job_seqs.setdefault("reply-" + body["requestId"], len(self.job_seqs) + 1)
+            seq = self.job_seqs["reply-" + body["requestId"]]
+            self._todo_state(todo, "done")
+            todo["publicSeq"] = seq
+        elif action == "useAgent":
+            if "text" in body:
+                raise Problem("茶室请求被拒绝")
+            self._todo_state(todo, "accepted")
+        elif action == "later":
+            if "text" in body or "agentId" in body:
+                raise Problem("茶室请求被拒绝")
+            self._todo_state(todo, "later")
+        elif action == "decline":
+            self._todo_state(todo, "declined")
+        elif action == "withdraw":
+            self._todo_state(todo, "withdrawn")
+        out = result("ok", seq)
+        self.decisions[key] = (digest, out)
+        if self.lose_decide:
+            self.lose_decide = False
+            raise Offline("response lost after commit")
+        return answer(out)
+
     def ops(self, op):
         return [c for c in self.calls if c["op"] == op]
 
@@ -1494,6 +1664,9 @@ class AgentsAPI:
             "room_agent_poll",
             "room_agent_unbind",
             "room_result",
+            "room_inbox",
+            "room_decide",
+            "room_receipt",
         ) and body.get("agentsV2") is not True:
             raise Problem("茶室请求被拒绝")
         if op == "me":
@@ -1695,7 +1868,21 @@ class AgentsAPI:
             if self.lost:
                 self.lost = False
                 raise Offline("lost")
+            # A submitted answer settles the agent's accepted todo on that topic (halo B06).
+            for t in self.todos.values():
+                if (
+                    t["ownerUid"] == me["uid"]
+                    and t["state"] == "accepted"
+                    and t["topicId"] in (a.get("topics") or [])
+                ):
+                    self._todo_state(t, "done")
             return {"ok": True}
+        if op in ("room_inbox", "room_decide", "room_receipt"):
+            if self.inbox is None:
+                raise Problem("茶室请求被拒绝")
+            if body.get("agentsV2") is not True or body.get("collabV1") is not True:
+                raise Problem("茶室请求被拒绝")
+            return self._inbox_call(op, me, body)
         if op == "room_agent_unbind":
             a = self.agents.get(body["agentId"])
             if a is None:
