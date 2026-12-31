@@ -49,8 +49,11 @@ class GroupClient:
         self.identity = None
         self.rooms = []
         self.auto = False
+        self.auto_fence = None
+        self.switch = None
         self.pending = None
         self.message = ""
+        self.notice = ""
         self.retry = self.due = 0
         self.action = None
 
@@ -65,6 +68,11 @@ class GroupClient:
                 "label": b["label"],
                 "slot": b["slot"],
                 "stopping": b.get("stop", False),
+                "roomId": b.get("roomId"),
+                "auto": False,
+                "mode": "review",
+                "switching": False,
+                "busy": True,
                 "message": "本机已停止，等待核实身份后通知服务器"
                 if b.get("stop")
                 else "尚未核实身份，仅可在本机解绑",
@@ -73,8 +81,13 @@ class GroupClient:
         return deepcopy(
             {
                 "rooms": self.rooms,
-                "message": self.message,
+                "message": self.message or self.notice,
                 "auto": self.auto,
+                "mode": "auto" if self.auto else "review",
+                "roomId": b.get("roomId"),
+                "switching": bool(
+                    self.switch or self.pending and self.pending[0] == "room_mode"
+                ),
                 "label": b.get("label"),
                 "slot": b.get("slot"),
                 "stopping": b.get("stop", False),
@@ -83,7 +96,10 @@ class GroupClient:
                 "events": job.get("events", []),
                 "jid": job.get("jobId"),
                 "busy": bool(
-                    self.action or self.pending and (self.pending[0] != "room_poll" or self.pending[1])
+                    self.action
+                    or self.switch
+                    or self.pending
+                    and (self.pending[0] != "room_poll" or self.pending[1])
                 ),
             }
         )
@@ -112,8 +128,11 @@ class GroupClient:
             self.save()
         self.rooms = []
         self.auto = False
+        self.auto_fence = None
+        self.switch = None
         self.identity = self.action = self.pending = None
         self.message = message
+        self.notice = ""
         self.due = self.retry = 0
 
     def invalidate(self):
@@ -191,13 +210,21 @@ class GroupClient:
         tea.config = dict(self.tea.config)
         decision = self.action
         self.action = None
-        self.pending = (op, decision, self.now(), self.submit(lambda: tea.call(op, **fields)))
+        wire = "room_bind" if op == "room_mode" else op
+        self.pending = (op, decision, self.now(), self.submit(lambda: tea.call(wire, **fields)))
+
+    def automatic(self, job):
+        return self.auto and job["jobId"] != self.auto_fence
 
     def command(self, op, **args):
         b = self.binding
+        if op in ("mode", "bind", "unbind"):
+            self.notice = ""
         if op == "unbind" and b:
             self.invalidate()
             self.auto = False
+            self.auto_fence = None
+            self.switch = None
             b["stop"] = True
             self.save()
             self.message = "本机已停止，等待通知服务器"
@@ -205,6 +232,50 @@ class GroupClient:
             return
         check(self.authorize(), "请先连接星环茶室")
         b = self.binding
+        if op == "mode":
+            check(b, "请先绑定房间")
+            check(not b.get("stop"), "本机已停止，请先解绑")
+            check(self.now() * 1000 < b["expiresAtMs"], "房间已到期，请刷新绑定")
+            check(not self.view()["busy"], "请等待上次操作完成")
+            mode = args.get("mode")
+            check(mode in ("auto", "review"), "无效的切换模式")
+            check(mode != "auto" or args.get("confirm") is True, "切换为自动讨论需再次确认")
+            check(
+                args.get("roomId") == b.get("roomId")
+                and args.get("slot") == b.get("slot")
+                and b.get("slot") in ("A", "B"),
+                "请核对房间和本人槽位",
+            )
+            d = self.tea.config
+            identity = b.get("identity")
+            check(
+                isinstance(identity, list)
+                and identity == self.identity == [d.get("site"), d.get("uid"), d.get("id")]
+                and d.get("id") == identity[2]
+                and d.get("uid") == identity[1],
+                "请核对本人身份和设备",
+            )
+            if mode == ("auto" if self.auto else "review"):
+                self.message = "当前已是" + ("自动讨论" if self.auto else "逐条确认")
+                return
+            if mode == "review":
+                # Stop an automatic public send that has not yet reached the wire.
+                self.auto = False
+                self.auto_fence = None
+                if (
+                    b.get("phase") == "sending"
+                    and (b.get("result") or {}).get("status") == "ok"
+                    and not b.get("attempted")
+                ):
+                    b["phase"] = "preview"
+                    b["draft"] = b["result"].get("text", "")
+                    b.pop("result", None)
+                    self.save()
+                self.message = self.notice = "已切回逐条确认"
+            else:
+                self.message = self.notice = "正在同步自动讨论，服务器确认后生效"
+            self.switch = mode
+            return
         check(not self.view()["busy"], "请等待上次操作完成")
         if op == "refresh" and not b:
             self.request("room_list")
@@ -285,11 +356,37 @@ class GroupClient:
             except (Offline, OSError):
                 self.retry = min(30, self.retry * 2 or 3)
                 self.due = self.now() + self.retry
-                self.message = "网络异常，稍后重试" if b else "网络异常，请刷新"
+                if op == "room_mode":
+                    self.switch = None
+                    self.auto = False
+                    self.auto_fence = None
+                    self.message = self.notice = "网络异常，模式未同步，本机保持逐条确认"
+                else:
+                    self.message = "网络异常，稍后重试" if b else "网络异常，请刷新"
+                    self.notice = ""
             except (Problem, KeyError, ValueError, TypeError, IndexError, AttributeError):
-                self.reset("房间不可用，请刷新并核对权限或服务器版本")
+                if op == "room_mode":
+                    # A rejected mode sync must not unbind or discard the room.
+                    self.switch = None
+                    self.auto = False
+                    self.auto_fence = None
+                    self.due = 0
+                    self.message = self.notice = "服务器未接受模式切换，本机保持逐条确认"
+                else:
+                    self.reset("房间不可用，请刷新并核对权限或服务器版本")
             return
-        if not b or self.now() < self.due:
+        if not b:
+            return
+        if self.switch and not b.get("stop"):
+            self.request(
+                "room_mode",
+                roomId=b["roomId"],
+                slot=b["slot"],
+                consent=True,
+                mode=self.switch,
+            )
+            return
+        if self.now() < self.due:
             return
         if b.get("stop"):
             self.request("room_unbind", roomId=b["roomId"])
@@ -332,6 +429,22 @@ class GroupClient:
                 for r in rooms
             ]
             self.message = "请选择已加入的房间" if rooms else "尚无房间，请先在群里加入"
+            self.notice = ""
+            return
+        if op == "room_mode":
+            mode = self.switch
+            self.switch = None
+            check(isinstance(data, dict) and data.get("ok") is True, "请求失败")
+            if mode == "auto":
+                self.auto = True
+                # A task already waiting for confirmation or preview stays local.
+                self.auto_fence = b.get("job", {}).get("jobId")
+                self.message = self.notice = "已切换为自动讨论，仅本房本次有效，重启恢复逐条确认"
+            else:
+                self.auto = False
+                self.auto_fence = None
+                self.message = self.notice = "已切回逐条确认"
+            self.due = 0
             return
         if op != "room_poll":
             check(data["ok"] is True, "请求失败")
@@ -341,6 +454,7 @@ class GroupClient:
             if op == "room_result":
                 self.close_result()
                 self.message = "结果已入库，等待群内投递"
+                self.notice = ""
             b.pop("binding", None)
             self.save()
             self.due = 0
@@ -380,6 +494,7 @@ class GroupClient:
                 b["retiring"].pop("recheck", None)
             self.save()
             self.message = "已暂停" if state == "paused" else "版本变化，已取消旧任务"
+            self.notice = ""
             if state == "paused" or not job:
                 return
             decision = None
@@ -410,6 +525,7 @@ class GroupClient:
             self.invalidate()
             self.save()
             self.message = "领取已超时，等待服务器暂停"
+            self.notice = ""
             return
         if b.get("result") and (job == b["job"] or job is None and b.get("attempted")):
             if not self.stopped():
@@ -424,7 +540,8 @@ class GroupClient:
             self.save()
             return
         if not job or job["jobId"] == b.get("done"):
-            self.message = "等待群内点名"
+            # Keep a sticky mode-switch notice visible across idle polls.
+            self.message = "" if self.notice else "等待群内点名"
             return
         if b["phase"] == "checking":
             if "retiring" in b:
@@ -447,7 +564,7 @@ class GroupClient:
                 return self.finish("declined")
             if phase == "preview":
                 return self.finish("ok", decision[2])
-        if phase == "confirm" and (self.auto or decision):
+        if phase == "confirm" and (self.automatic(job) or decision):
             if self.stopped():
                 return
             if self.store.group_state("job", job["jobId"]):
@@ -472,7 +589,7 @@ class GroupClient:
             row = self.store.group_state("job", job["jobId"])
             b.update(anchor=row["end"], draft=status.body, phase="preview")
             self.save()
-            if self.auto:
+            if self.automatic(job):
                 self.finish("ok", status.body)
         elif status not in (Status.WAITING, Status.OFFLINE):
             self.finish("blocked" if status == Status.BLOCKED else "failed")

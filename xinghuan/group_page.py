@@ -2,9 +2,9 @@
 
 import time
 
-from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QPlainTextEdit
+from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QPlainTextEdit, QWidget
 
-from .compose import Picker
+from .compose import Picker, confirm
 from .visual import GRAY, INK, RUST, box, btn, label, row
 
 
@@ -32,6 +32,13 @@ class GroupPage(QDialog):
         line.addWidget(self.rooms, 1)
         line.addWidget(self.refresh)
         layout.addLayout(line)
+        self.modebar = QWidget()
+        mode_line = row(self.modebar)
+        self.modeinfo = label("", 14, GRAY, 500, True)
+        self.modebtn = btn("切换为自动讨论", self.toggle_mode)
+        mode_line.addWidget(self.modeinfo, 1)
+        mode_line.addWidget(self.modebtn)
+        layout.addWidget(self.modebar)
         self.pick = btn("选择专用 Codex 会话", self.choose)
         self.consent = QCheckBox("我确认使用低权限专用会话，允许在此群公开回复")
         self.auto = QCheckBox("仅本房本次自动讨论，跳过入队确认和回群预览")
@@ -99,7 +106,35 @@ class GroupPage(QDialog):
     def accept_job(self):
         self.ask("accept", jid=self.jid, text=self.editor.toPlainText())
 
+    def toggle_mode(self):
+        state = self.state
+        if state.get("mode") == "auto" or state.get("auto"):
+            self.ask(
+                "mode",
+                mode="review",
+                confirm=False,
+                roomId=state.get("roomId"),
+                slot=state.get("slot"),
+            )
+            return
+        if not confirm(
+            self,
+            "切换为自动讨论",
+            "切换后，本房后续新任务会跳过「确认入队」和「回群预览」，生成后直接公开发送。\n\n"
+            "仅作用于当前房间、本设备和本次运行，不影响对方，也不会暂停房间；重启后恢复逐条确认。",
+            "确认切换为自动讨论",
+        ):
+            return
+        self.ask(
+            "mode",
+            mode="auto",
+            confirm=True,
+            roomId=state.get("roomId"),
+            slot=state.get("slot"),
+        )
+
     def render(self, state):
+        self.state = state
         rows = state.get("rooms", [])
         if self.previous != rows:
             self.previous = rows
@@ -116,6 +151,20 @@ class GroupPage(QDialog):
             w.setEnabled(not busy and (w == self.refresh or bool(rows)))
         if bound:
             self.clear_choice()
+        auto = bool(state.get("auto")) or state.get("mode") == "auto"
+        self.modebar.setVisible(bound)
+        if bound:
+            self.modeinfo.setText(
+                f"当前模式：{'自动讨论' if auto else '逐条确认'}"
+                f" · 作用房间：{state.get('label') or ''} · {state.get('slot') or ''}"
+            )
+        self.modebtn.setText("切回逐条确认" if auto else "切换为自动讨论")
+        self.modebtn.setEnabled(
+            bound
+            and not busy
+            and not state.get("stopping")
+            and not state.get("switching")
+        )
         self.unbind.setEnabled(bound and not state.get("stopping"))
         phase = state.get("phase")
         self.jid = state.get("jid")
