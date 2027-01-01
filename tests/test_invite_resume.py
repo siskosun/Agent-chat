@@ -1268,6 +1268,140 @@ def test_offline_and_rechecking_gate_ai_but_keep_manual_reply_and_later(home):
     assert calls(e.api, "room_decide")[-1]["action"] == "later"  # only the manual later was sent
 
 
+def test_other_device_revoked_row_does_not_block_manual_reply_and_later(home):
+    e = home
+    g = e.g
+    e.login()
+    g.command("home_watch", on=True)
+    todo_a = e.api.add_todo(TOPIC_A)
+    e.settle(g)
+    e.probe(g)
+    # The same employee on another device: one topicId=null, boundHere=false, revoked row.
+    foreign = e.api.new_id()
+    e.api.agents[foreign] = {
+        "agentId": foreign,
+        "alias": "B",
+        "uid": OWNER,
+        "device": "other-device",
+        "mode": "review",
+        "roleText": "评审",
+        "position": 2,
+        "consent": True,
+        "state": "active",
+        "legacy": False,
+        "topics": [],
+        "displayName": "虚构星火",
+        "availability": "revoked",
+    }
+    tid_a = e.new_thread()
+    b_a = e.bind_topic(g, "A", TOPIC_A, tid_a)
+    key = f"{ROOM}/{b_a['agentId']}"
+    g.command("todo_enable", on=True, key=key)
+    e.advance(g, 16)
+    rows = g.v2.server[ROOM]
+    other = next(r for r in rows if r["agentId"] == foreign)
+    assert other["topicId"] is None and other["boundHere"] is False
+    assert other["availability"] == "revoked"
+    assert any(r["agentId"] == b_a["agentId"] and r["availability"] == "online" for r in rows)
+    assert g.v2._identity_availability(IDENT) == "online"
+    assert g.v2._gated(g.v2.bindings[key]) is False
+
+    todo_a_id = todo_a["todoId"]
+    rev_a = e.api.todos[todo_a_id]["revision"]
+    g.command("todo_decide", key=key, todoId=todo_a_id, action="reply", rev=rev_a, text="虚构人工答复")
+    e.settle(g)
+    decide = calls(e.api, "room_decide")[-1]
+    assert decide["action"] == "reply" and decide["inviteId"] == todo_a_id
+    assert e.api.todos[todo_a_id]["state"] == "done"
+
+    todo_b = e.api.add_todo(TOPIC_A)
+    e.advance(g, 11)
+    rev_b = e.api.todos[todo_b["todoId"]]["revision"]
+    g.command("todo_decide", key=key, todoId=todo_b["todoId"], action="later", rev=rev_b)
+    e.settle(g)
+    later = calls(e.api, "room_decide")[-1]
+    assert later["action"] == "later" and later["inviteId"] == todo_b["todoId"]
+    assert e.api.todos[todo_b["todoId"]]["state"] == "later"
+    assert g.v2._identity_availability(IDENT) == "online"
+    assert g.v2._gated(g.v2.bindings[key]) is False
+
+
+def test_unattributed_and_legacy_revoked_rows_do_not_block_manual_reply(home):
+    e = home
+    g = e.g
+    e.login()
+    g.command("home_watch", on=True)
+    todo = e.api.add_todo(TOPIC_A)
+    e.settle(g)
+    e.probe(g)
+    tid = e.new_thread()
+    b = e.bind_topic(g, "A", TOPIC_A, tid)
+    key = f"{ROOM}/{b['agentId']}"
+    g.command("todo_enable", on=True, key=key)
+    e.settle(g)
+
+    def revoked_row(agent_id, legacy):
+        return parse_agent_row(
+            {
+                "agentId": agent_id,
+                "alias": "B",
+                "roleText": "评审",
+                "state": "active",
+                "position": 2,
+                "boundHere": False,
+                "legacy": legacy,
+                "displayName": "虚构星火",
+                "topicId": None,
+                "availability": "revoked",
+                "lastSeenAt": 1900000000000,
+            }
+        )
+
+    # Another member's row smuggled into this room's cached rows...
+    g.v2.server[ROOM].append(revoked_row(str(uuid.uuid4()), False))
+    # ...and a stale pre-bind legacy snapshot carrying this binding's own agentId.
+    g.v2.server[ROOM].append(revoked_row(b["agentId"], True))
+    g.v2._apply_availability(g.v2.bindings[key])
+    assert g.v2._identity_availability(IDENT) == "online"
+    assert g.v2._gated(g.v2.bindings[key]) is False
+    todo_id = todo["todoId"]
+    rev = e.api.todos[todo_id]["revision"]
+    g.command("todo_decide", key=key, todoId=todo_id, action="reply", rev=rev, text="虚构人工答复")
+    e.settle(g)
+    decide = calls(e.api, "room_decide")[-1]
+    assert decide["action"] == "reply" and decide["inviteId"] == todo_id
+    assert e.api.todos[todo_id]["state"] == "done"
+
+
+def test_own_revoked_topic_still_blocks_manual_reply_and_later(home):
+    e = home
+    g = e.g
+    e.login()
+    g.command("home_watch", on=True)
+    todo = e.api.add_todo(TOPIC_B)
+    e.settle(g)
+    e.probe(g)
+    tid_a, tid_c = e.new_thread(), e.new_thread()
+    b_a = e.bind_topic(g, "A", TOPIC_A, tid_a)
+    b_c = e.bind_topic(g, "C", TOPIC_B, tid_c)
+    key_a, key_c = f"{ROOM}/{b_a['agentId']}", f"{ROOM}/{b_c['agentId']}"
+    g.command("todo_enable", on=True, key=key_c)
+    e.settle(g)
+    assert g.v2._identity_availability(IDENT) == "online"
+    # One own binding on this device reports revoked: every manual action stays refused.
+    assert e.gate(b_a["agentId"], "revoked") == "revoked"
+    assert g.v2._gated(g.v2.bindings[key_a]) is True and g.v2._gated(g.v2.bindings[key_c]) is True
+    todo_id = todo["todoId"]
+    rev = e.api.todos[todo_id]["revision"]
+    sent = len(calls(e.api, "room_decide"))
+    with pytest.raises(Problem, match="授权已撤销"):
+        g.command("todo_decide", key=key_c, todoId=todo_id, action="reply", rev=rev, text="不应发出")
+    with pytest.raises(Problem, match="授权已撤销"):
+        g.command("todo_decide", key=key_c, todoId=todo_id, action="later", rev=rev)
+    assert len(calls(e.api, "room_decide")) == sent
+    assert e.api.todos[todo_id]["state"] == "pending"
+
+
 def test_invalid_home_responses_fail_closed_with_zero_writes(home):
     e = home
     g = e.g
