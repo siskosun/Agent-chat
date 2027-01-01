@@ -85,3 +85,12 @@
 | 群内私有待办与最小私聊提示（B08） | 是 | 未核实 | 仅离线模拟：群内只留最小提示，拒绝后不再私聊；真实私聊与撤回待现场 | 待测 |
 
 现场补录窗口、双方模式、各步实际结果、撤销与回退计数。每个失败项单列“步骤 / 预期 / 脱敏实测 / 影响 / 修复单链接 / 复测版本与结论”。当前无现场结果，修复单待定。全部通过并经负责人复核后再评估放行。
+
+## 二期验收（W06）
+
+- 范围：Issue #7 二期验收的**离线、合成数据**部分。只证明假飞书 + 假 Codex + 隔离 PostgreSQL 条件下，真实客户端/适配器与只读 Halo 验收源（`aa5bfd2`）的真实行为符合预期可见集合；**不等于**现场结果，也不改变上表“放行记录”的任何现场列。
+- 证据入口：`docs/W06-ACCEPTANCE.md`（A 自动化 / B 现场实测（未测、保持开放）/ C 验收条款映射 / D 未覆盖项与边界 / E 回退、与计划出入及发现）；命令读数与回归见 `docs/VERIFICATION.md` 的「v0.6 二期验收（W06）离线验收」一节。
+- 离线结论：`py -3.12 tools/check_group_w06.py` 两遍均退出 0，共 52 例（S1:6、S2:11、S3:6、S4:10、S5:8、S6:11），7 类守卫自测 7/7 命中且干净数据零误报，文档一致性自检与 4 项变异自测通过；回归 `check_group.py`、`check_group_ui.py`、`check_collaboration.py`（两遍）、`pytest`（509 passed）、`check_group_reports.py`（44 例）、`check_release_matrix.py`（M1/M2a/M2b/M3）均与基线一致。
+- 现场：B 节 11 条现场实测全部“未测、保持开放”（真实飞书群与机器人、真实 Codex、真实员工账号、Halo 前端 `rooms-ui`/`room-return`/`room-report-ui` 无 `dist/` 无法构建、真实签名与凭据等）；缺现场证据前不作放行结论。
+- 已知边界与发现（未修，建议另开单）：收紧策略取消在途答复后请求停在 `active`；`invitation.expires` 只在返回引用路径生效；同 uid 两台设备各绑一个 Agent 时设备端 `useAgent` 被拒；撤销设备不吊销同 uid 网页会话；全量摘要超过 7 条公开事件会被客户端判记录无效；`end/previewing` 结果为 `discarded`。逐条见 `docs/W06-ACCEPTANCE.md` E 节。
+- 停发与回退：本单只新增离线验收脚本与报告，不改 `xinghuan/**`、不改 Halo、不改既有脚本；停发时撤回 `tools/check_group_w06.py`、`docs/W06-ACCEPTANCE.md` 与 `tools/group_sandbox.mts` 的 `sync`/`expire` 追加分支、两份文档的追加节即可，现有流程与放行记录不受影响（发布级回退演练见 `check_release_matrix.py` 与 `docs/COLLAB-RELEASE.md`）。
