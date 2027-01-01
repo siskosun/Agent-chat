@@ -1536,8 +1536,33 @@ class AgentsClient:
         del b["retiring"]
         return Status.DISCARDED
 
+    def _identity_row(self, identity, room_id, row):
+        """Whether a cached agentsV2 row belongs to this identity's own device binding.
+
+        halo's boundHere is the owner flag (device === me.id && !legacy). A legacy row is
+        an old slot mirror, never this device's V2 binding: a bind reuses its agentId and
+        only later answers show the promoted binding, so a pre-bind probe snapshot can still
+        carry legacy=true, boundHere=false, revoked for the very agentId just bound here.
+        Rows without the flag fall back to a local collab binding of the same agentId.
+        """
+        if room_id is None or not isinstance(row, dict) or row.get("legacy") is True:
+            return False
+        if row.get("boundHere") is True:
+            return True
+        agent_id = row.get("agentId")
+        if not agent_id:
+            return False
+        return any(
+            b.get("collab")
+            and b.get("identity") == identity
+            and b.get("roomId") == room_id
+            and not b.get("pending")
+            and b.get("agentId") == agent_id
+            for b in self.bindings.values()
+        )
+
     def _identity_availability(self, identity):
-        """One employee/device across every topic and room: any non-online row wins, fail closed."""
+        """One employee/device across every topic and room: any non-online own row wins, fail closed."""
         if not (isinstance(identity, list) and len(identity) == 3):
             return None
         values = []
@@ -1551,11 +1576,15 @@ class AgentsClient:
             found = True
             return True
 
-        for rows in self.server.values():
+        for room_id, rows in self.server.items():
             if not isinstance(rows, list):
                 continue
             for row in rows:
-                if isinstance(row, dict) and "availability" in row and not take(row.get("availability")):
+                if not (isinstance(row, dict) and "availability" in row):
+                    continue
+                if not self._identity_row(identity, room_id, row):
+                    continue
+                if not take(row.get("availability")):
                     return None
         for b in self.bindings.values():
             if not (b.get("collab") and b.get("identity") == identity and not b.get("pending")):
@@ -1568,12 +1597,14 @@ class AgentsClient:
             elif not take(b.get("availability")):
                 return None
         if self._home_identity() == list(identity):
-            for meta in self.home_rooms.values():
-                rows = meta.get("rows")
+            for room_id, meta in self.home_rooms.items():
+                rows = meta.get("rows") if isinstance(meta, dict) else None
                 if not rows:
                     continue
                 for row in rows:
-                    if not take(row.get("availability") if isinstance(row, dict) else None):
+                    if not isinstance(row, dict) or not self._identity_row(identity, room_id, row):
+                        continue
+                    if not take(row.get("availability")):
                         return None
         if not found:
             return None
