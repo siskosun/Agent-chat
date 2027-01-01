@@ -11,11 +11,31 @@ BASE = Path(__file__).resolve().parent.parent
 assert Path.cwd().resolve() == BASE and sys.maxsize > 2**32 and os.name == "nt"
 
 
-def build(relay):
+def prepare_out(argv):
+    """Resolve the optional `--out <absolute empty directory>` with strict checks."""
+    from release import build_root
+
+    if "--out" not in argv:
+        return BASE
+    out = build_root(argv)
+    if out.exists():
+        if not out.is_dir() or out.is_symlink() or out.is_junction():
+            raise SystemExit("--out 必须是独立目录，不得是符号链接或联接点")
+        if any(out.iterdir()):
+            raise SystemExit("--out 必须是空目录，不得复用已有构建目录")
+    else:
+        out.mkdir(parents=True)
+    if (out / "build").exists() or (out / "dist").exists():
+        raise SystemExit("--out 下不得预先存在 build/ 或 dist/")
+    return out
+
+
+def build(relay, out=None):
+    out = out or BASE
     name = "XinghuanRelay" if relay else "XinghuanDuet"
     from xinghuan import VERSION
 
-    version_file = BASE / "build" / ("version-" + name + ".txt")
+    version_file = out / "build" / ("version-" + name + ".txt")
     version_file.parent.mkdir(parents=True, exist_ok=True)
     filever = tuple(map(int, VERSION.split("."))) + (0,)
     description = "星环对话 · 内网中转" if relay else "星环对话 · Codex 桌面连接器"
@@ -32,6 +52,8 @@ def build(relay):
         f"VSVersionInfo(ffi=FixedFileInfo(filevers={filever},prodvers={filever},mask=63,flags=0,OS=262148,fileType=1,subtype=0,date=(0,0)),kids=[StringFileInfo([StringTable('080404B0',[{fields}])]),VarFileInfo([VarStruct('Translation',[2052,1200])])])",
         encoding="utf8",
     )
+    build_dir = out / "build"
+    dist_dir = out / "dist"
     args = [
         sys.executable,
         "-m",
@@ -43,11 +65,11 @@ def build(relay):
         "--noupx",
         "--onedir",
         "--specpath",
-        "build/spec",
+        str(build_dir / "spec"),
         "--workpath",
-        "build/obj",
+        str(build_dir / "obj"),
         "--distpath",
-        "dist",
+        str(dist_dir),
         "--name",
         name,
         "--icon",
@@ -78,7 +100,7 @@ def build(relay):
             "PySide6.QtQuick",
             "main.py",
         ]
-    dest = BASE / "dist" / name
+    dest = dist_dir / name
     if dest.exists():
         if dest.resolve() != dest or dest.is_symlink() or dest.is_junction():
             raise RuntimeError("bad output")
@@ -96,8 +118,10 @@ def build(relay):
 
 
 if __name__ == "__main__":
+    argv = sys.argv[1:]
+    out = prepare_out(argv)
     subprocess.run([sys.executable, "tools/assets.py"], check=True)
-    if "--relay-only" not in sys.argv:
-        build(False)
-    if "--desktop-only" not in sys.argv:
-        build(True)
+    if "--relay-only" not in argv:
+        build(False, out)
+    if "--desktop-only" not in argv:
+        build(True, out)

@@ -73,6 +73,27 @@ $Python = '.\.venv\Scripts\python.exe'
 
 产物包括带开始菜单入口的当前用户 MSI、保留可替换 Qt 库的便携目录及 ZIP、可选中转包、白名单源码包和 SHA-256 清单。验证脚本使用 Windows Installer 的管理解包模式，不向系统注册产品；随后比对文件、执行不投递消息的自检，并在独立临时目录测试中转程序。
 
+版本规则：安装包与产物名只取 `xinghuan.VERSION` 与 `pyproject.toml` 的 `project.version`（两者一致且为 `数字.数字.数字`，当前 1.2.1）；`v0.6` 只是协作设计编号，不写进产物名、MSI ProductVersion 或安装目录。候选构建使用独立空目录（建议 C 盘临时目录），全部输出只落在该目录的 `build/` 与 `dist/`；脚本拒绝相对路径、符号链接/联接点与已有构建产物的目录，省略 `--out` 时保持上面的仓库根行为：
+
+```powershell
+$Out = Join-Path $env:TEMP ("r01-candidate-" + (Get-Date -Format yyyyMMddHHmmss))
+& $Python tools\freeze.py --out $Out
+& $Python tools\msi.py --out $Out
+& $Python tools\release.py --out $Out
+& $Python tools\verify_release.py --out $Out
+```
+
+`verify_release.py` 默认严格要求打包桌面 `--check` 返回 0；本机 Codex CLI 低于 0.179.0 时会返回 15/16，可显式加 `--allow-codex-unavailable` 完成摘要、源码白名单、Qt 与包内容、打包中转、MSI 管理解包及回退清单顺序的结构校验，并打印「WARN/未覆盖」警告；该参数不把 15/16 记为通过，11–14 仍判失败。只有具备 Codex CLI 0.179.0 的机器上默认命令全绿，才能作为全绿证据。
+
+两仓兼容矩阵与四阶段回退清单见 [协作候选发布与回退](docs/COLLAB-RELEASE.md)。矩阵离线运行，需设置 `TEAHOUSE_SOURCE` 指向只读 Halo 验收源（仅回环、每组建临时隔离库、串行执行，不连接真实飞书、真实 Codex 或生产）：
+
+```powershell
+$env:TEAHOUSE_SOURCE = "D:\Documents\halo-worktrees\halo-acceptance"
+py -3.12 tools\check_release_matrix.py
+```
+
+脚本按 M1、M2a、M2b、M3 串行打印各组 PASS 行与计数（可用/不可用入口、Fake 调用、写请求、撤销后新提交）并以 0 退出；打包成功与离线全绿不替代 C05、T08 复跑与现场放行。
+
 ## 代码入口
 
 | 文件 | 作用 |
