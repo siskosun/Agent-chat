@@ -1,5 +1,63 @@
 # 验证记录
 
+## R01 Windows 候选包、两仓兼容与分阶段回退（Issue #39）
+
+**不构成发布或试点放行**：本节只记录离线、合成数据下的可复现证据；打包成功与离线全绿不能替代 C05（#35）、T08（#10）复跑、现场冒烟与负责人复核，放行仍按 [飞书群双机试点手册](GROUP-PILOT.md) 登记。完整发布说明、候选登记表模板与回退清单原文见 [协作候选发布与回退](COLLAB-RELEASE.md)。
+
+基线与环境（Windows 11 x64 + Git Bash）：
+
+- Agent-chat 基线 `4e9399cbc3d49be76d998eacb18e663d85660fc4`；Halo 只读验收源 `aa5bfd278acc4cee2a906d1eeb8e7e5ed90a243b`（`git status --short` 为空，未改任何 Halo 文件）。
+- `py -3.12` = 3.12.10；Node v22.23.4；PyInstaller 6.22.3、PySide6-Essentials 6.12.1（`requirements-build.txt` 未改）；安装包版本取 `xinghuan.VERSION` = `pyproject.toml` = 1.2.1，`v0.6` 仅为设计编号。
+- 全量 pytest：基线 495 项；本单新增 `tests/test_release.py` 11 项，合计 **506 passed**（退出 0）；`ruff check` 对新增/修改工具与测试无告警。
+- `py -3.12 main.py --check` 本机**退出 15**：11–14（图形离屏/DPAPI/PyNaCl/异常）阶段未触发，15 为 Codex 检测失败——本机 `codex-cli 0.162.1` 缺少 README 要求的 0.179.0 的队列能力。这是环境事实与未覆盖项，不记为通过，也不代表打包结构失败。
+- 两仓回归：`tools/check_group.py` 两遍均退出 0（一期 29 条群消息与 agentsV2 既有计数不变）；`tools/check_release_matrix.py` 两遍均退出 0（见下表）；既有 `tools/check_collaboration.py` 在本 worktree 与未改动的 main 基线（`4e9399c`）上均于 G1 的 `todo_decide(reply)` 抛出 `Problem: 授权已撤销，已停止新生成，请求已保留`（退出 1），属既有基线/环境问题、非本单改动引入（该脚本、`xinghuan/**`、既有测试与 Halo 均未改，`tools/group_sandbox.mts` 仅新增可选 `profile` 且缺省路径等价），记为未覆盖项、不计通过。
+- 既有 M09/M10/B10 记录与基线脚本 `tools/check_group.py`、`tools/check_collaboration.py`、`tools/check_group_ui.py` 的语义不变。
+
+候选构建（独立空目录；输出只落 `<out>/build` 与 `<out>/dist`，不联网、不上传、不发布、不注册产品）：
+
+```powershell
+py -3.12 tools\freeze.py --out "<C 盘空目录>"
+py -3.12 tools\msi.py --out "<C 盘空目录>"
+py -3.12 tools\release.py --out "<C 盘空目录>"
+py -3.12 tools\verify_release.py --out "<C 盘空目录>" --allow-codex-unavailable
+```
+
+实测（C 盘两个独立空目录各按三命令构建一次，均退出 0）：`freeze` 在 `<out>/dist` 生成 `XinghuanDuet`（192 个文件）与 `XinghuanRelay`（30 个文件）；`msi` 打印 `MSI XinghuanDuet-1.2.1-x64.msi payload 192 components 16`；`release` 打印三个 zip 名与字节数（桌面约 51.2 MB、中转约 8.83 MB、源码约 556 KB，随构建时间戳略有差异）与 `SHA256SUMS.txt 4 行 已写入 <out>\dist\SHA256SUMS.txt`（顺序：桌面 ZIP、中转 ZIP、源码 ZIP、MSI）。两次构建的产物名、4 行清单格式与归档条目数一致（桌面 192、中转 30、源码 83，源码包 83 项内容 CRC 完全相同）；两次摘要值不同（可执行文件内嵌构建时间戳与归档时间），不要求相等、不宣称字节级可复现；两次摘要登记见实现 Handoff/PR。`assets.py` 会确定性重写受版本控制资产：`git diff --exit-code -- docs/star.png docs/star.ico docs/licenses` 为空；本机 `assets.py` 从已安装包复制许可文本（含 CRLF 混合行尾，与仓库 LF 规范化后内容一致），验证完成后已把这 5 个许可文件还原到 HEAD，避免把生成资产噪声留在工作区；仓库无 `dist/`、`build/` 残留。
+
+`verify_release.py` 断言与实测：
+
+- 默认严格模式要求打包桌面 `--check` 退出 0；本机 `codex-cli 0.162.1` 下严格模式退出 1（`AssertionError: 桌面 --check 失败 exit=15`，此前已 PASS 产物/摘要、源码包与白名单、文档与回退顺序、桌面与中转包内容），未放宽。显式 `--allow-codex-unavailable` 时退出 0，并打印 `WARN/未覆盖：Codex CLI 未就绪（--check=15），已按 --allow-codex-unavailable 标记未覆盖，不计通过`（便携桌面与 MSI payload 各一次）及 `WARN/未覆盖：Codex CLI 未就绪时的打包桌面 --check（exit 15/16）不计通过`；11–14 一律结构失败。全绿需在具备 Codex CLI 0.179.0 的机器/流水线去掉该参数复跑。
+- 实测 PASS 行（两个空目录构建的候选均退出 0）：`产物清单与摘要：版本 1.2.1（semver 且与 pyproject.toml 一致，拒绝 0.6/v0.6），4 行 SHA256SUMS.txt 与实际文件一致`；`源码包与白名单逐一相等（83 个文件，含 tools/group_events.json、server/README.md、server/*.patch）`；`源码包禁止项为空，docs/COLLAB-RELEASE.md 与 docs/VERIFICATION.md 存在，回退四阶段顺序正确`；`desktop 包内容与 Qt 策略通过（192 个文件，根目录与 _internal 允许集合、禁止项、哨兵均为空）`；`relay 包内容与 Qt 策略通过（30 个文件，根目录与 _internal 允许集合、禁止项、哨兵均为空）`；`打包中转 init/serve/health/重复写/清理`；`MSI 管理解包 payload 与便携包 manifest 相等（192 个文件），未注册产品`；`注册表 HKCU\Software\Xinghuan\Duet 与用户数据目录快照未变化`；`回退清单顺序：先停派发和外发 → 再核实未决回执 → 关闭新增能力 → 切回兼容客户端与服务端`；`通过：R01 发布校验（离线、结构断言全部通过）`。
+- 结构断言：`SHA256SUMS.txt` 恰 4 行且名称/顺序/摘要与实际文件一致、`dist` 无未登记产物、版本 semver 且与 `pyproject.toml` 一致并拒绝 `0.6`/`v0.6`；源码包 manifest 与 `release.sources()` 逐一相等（含 `tools/group_events.json`、`server/README.md`、`server/*.patch`、`docs/COLLAB-RELEASE.md`），禁止项为空；桌面/中转/MSI 管理解包 payload 的根目录允许集合、必需文档字节一致、Qt 必需模块/平台插件存在且允许集外 Qt6 模块为零、`_cffi_backend*.pyd` 存在、无测试数据/缓存/私有配置/密钥/数据库/哨兵文本；`--check` 前后解包目录 manifest 不变；打包中转 `init/serve/health/重复写/清理` 通过；`msiexec /a` 管理解包 payload 与便携桌面 manifest 相等；`HKCU\Software\Xinghuan\Duet` 与 `%LOCALAPPDATA%\XinghuanDuet` 快照不变。
+- 负控制实测（临时副本，不改仓库/候选；均退出 1 并指出具体项）：`SHA256SUMS.txt` 删一行 → `SHA256SUMS.txt 应为 4 行，实际 3 行`；中转 ZIP 追加 1 字节 → `摘要不匹配：XinghuanRelay-1.2.1-x64.zip`；桌面包与便携目录同时放入 `private.key`/`tests/fixtures/a.json`/`__pycache__/x.pyc` 并更新摘要 → `('desktop', ['根目录含未允许项：__pycache__', '根目录含未允许项：private.key', '根目录含未允许项：tests', '包内含禁止目录：tests/fixtures/a.json', …])`；源码包追加 `.env` 并更新摘要 → `('源码包清单与白名单不一致', ['.env'])`。
+
+两仓兼容矩阵实测（`py -3.12 tools/check_release_matrix.py`，需 `TEAHOUSE_SOURCE` 指向只读 Halo；仅回环、每组建独立临时 PG 库与 Vault、串行；退出 0，连续两遍计数一致）：
+
+| 组 | 服务端 profile / 客户端 | 可用入口 | 不可用入口 | 一期旧模式 | 禁工具 | 撤销 | 凭据不进包 | 实测计数 |
+|---|---|---|---|---|---|---|---|---|
+| M1 新服务关闭新开关 × 旧桌面 | `agentsV2` / 仅 V1 旧协议客户端代理 | V1 单问/接力/暂停恢复/成员变化全流程 | `collabV1` 不回显；`room_inbox`/`room_report_get`/`room_decide` 被拒；无首页/本房待办/汇报入口 | 29 条群消息 / 7 条确认回答 | 全部 V1 模型输入含固定边界句 | 撤销后连接失效、请求被拒、零新写 | 请求/提示/群消息/私聊无凭据或哨兵 | 可用 1，不可用 4，Fake 9，写请求 103，撤销后新提交 0 |
+| M2a 新桌面 × 新服务（仅关闭协作开关） | `agentsV2` / 新桌面 `GroupClient`（`home_watch` 开） | agentsV2 既有绑定/轮询（`check_group.suite_v2` 13 条群消息） | 协商无 `collabV1` 回显→首页 0 行固定提示失败关闭；`room_inbox` 被拒；`todo_enable`/`report_enable` 固定提示「请先绑定话题 Agent」；零 `room_decide`/零 Codex | 13 条群消息 | 旧模式输入含边界句；禁用能力零生成 | 撤销后连接失效、零新写 | 请求/提示/日志无凭据或哨兵 | 可用 1，不可用 4，Fake 5，写请求 93，撤销后新提交 0 |
+| M2b 新桌面 × 旧服务（旧 V1 形状） | `v1` / 新桌面 `GroupClient`（`home_watch` 开） | 探测被拒后退回 V1，V1 绑定/单问/回执可用 | 首页固定提示「当前服务端未启用话题协作，首页待办不可用」；零 `room_agents`/`room_decide`/`room_report_*` | V1 单问 + 回执 4 条群消息 | 模型输入含边界句 | 撤销后连接失效、零新写 | 请求/提示/日志无凭据或哨兵 | 可用 1，不可用 1，Fake 1，写请求 21，撤销后新提交 0 |
+| M3 两端新版逐项启用 | `collab` / 新桌面 `GroupClient`（dev 两台设备、qa 一台） | ① 协作基线（仅 `room_list`/`room_agents`）与同服务端 V1 单问 4 条群消息；② 首页待办只读 1 条最小投影行；③ 本房待办核对/草稿/`reply`/`later`/`useAgent`（Fake 恰 1 次，输入含材料/问题/边界句、不含草稿），回执丢失后按原 `requestId` 核对 `settled`、公开答复恰 1 次、群消息不改写；④ 仅 `room_report_get{roomId,agentsV2,collabV1}`（10 秒间隔，无重试循环）；⑤ 注入工具活动后仅提交一次 `room_result(status=blocked，无正文)`；⑥ 逐项关闭后入口消失、零新请求、已提交台账/记录保留、协作基线仍可用 | ① 未启时零 `room_inbox`/`room_decide`/`room_report_*`；③ 丢回执期台账 `unknown` 不换号；④ 未在网页创建本人约定→固定提示「尚无本人汇报约定；请先在网页创建并绑定本机 Agent 与话题」，零 `room_report_submit/decide/receipt`；⑤ 群内固定提示「答复已拦截」，房间/请求 `paused`，零新公开、零新生成；⑦ 撤销 dev 后设备失效、群内「授权失效，已暂停」、qa 设备不受影响、qa 待办被拒「房间已暂停或已结束，暂停期间不提交」 | 同服务端 V1 单问一轮通过（4 条群消息） | 全部 Fake 输入含边界句；工具活动只提交 `blocked` 结果 | 撤销 dev 一台设备后零新提交，另一设备连接不受影响 | 请求体/视图/提示/群消息无凭据或哨兵 | 可用 7，不可用 1，Fake 3，写请求 161，撤销后新提交 0 |
+| 合计 | 四组串行 | — | — | — | — | — | — | 可用 10，不可用 10，Fake 18，写请求 378，撤销后新提交 0；端口与临时目录已回收 |
+
+- M1「旧桌面」与 M2b「旧服务」是**协议级离线代理**（关闭开关的服务端 profile + 仅 V1 客户端），不是历史版本二进制真机；不能据此断言跨版本升级/回退。
+- M3 ④ 只覆盖未创建网页约定时的失败关闭；C03 汇报正例端到端由 C05 #35 覆盖（客户端规则仍由 `tests/test_group_report.py` 覆盖）。
+- 矩阵附带 `tests/fixtures/release_matrix.json` 正反 fixture（策略函数级），不替代两仓脚本结果。
+
+回退顺序（与 `tools/release_policy.py` 的 `ROLLBACK_STAGES` 及 `docs/COLLAB-RELEASE.md` 第 7 节同源，顺序不可交换）：
+
+1. `stop_dispatch_outbound` 先停派发和外发：停止监听与 worker（关闭 `WB_ROOM_ENABLED`），各设备关闭/隐藏新增外发能力并暂停确认；核对群消息、`room_outbox`、`room_entry_outbox`、`room_job` 至少两个周期无新增。不得先删数据、先卸载客户端或先关服务端。
+2. `verify_pending_receipts` 再核实未决回执：逐项核对服务端 `room_outbox.needs_check`、`room_entry_outbox.needs_check`、`room_inbox` 未决与客户端 `inbox_*`/`report_*` 待核对台账，对照公开时间线与群消息；只允许按原 `requestId`/`sourceEventId` 核对，禁止换号补发、重复公开或清零重试计数。
+3. `disable_new_features` 关闭新增能力：关闭 `WB_ROOM_COLLAB_V1`（按需再关 `WB_ROOM_AGENTS_V2`），隐藏/停用首页待办、话题绑定、本房待办、进展汇报，停止新增轮询与调度；保留迁移、历史表与本机密封记录，不删除数据、不回滚数据库。
+4. `switch_back_compatible` 切回兼容客户端与服务端：按登记的兼容版本与 SHA 切回旧客户端与旧服务端，用旧流程（一期群单问/回归）冒烟，确认无新派发与外发；保留迁移与历史表，真实恢复/清理另按授权。
+
+C05、T08 复跑与登记：后续 C05（#35）、T08（#10）须复跑 `docs/COLLAB-RELEASE.md` 同一清单，登记两仓 SHA、`SHA256SUMS.txt` 四项摘要、功能开关（`WB_ROOM_ENABLED`/`WB_ROOM_AGENTS_V2`/`WB_ROOM_COLLAB_V1` 与桌面 `home_watch`/本房待办/进展汇报）、隔离群条件（独立测试群、固定成员、仅虚构材料、不连接生产）、离线/现场冒烟结果；**打包成功与离线全绿不能替代现场放行**，放行仍按 `docs/GROUP-PILOT.md` 由负责人复核。
+
+未覆盖项：真实 Codex CLI ≥0.179.0 下 `--check` 全绿（本机为 15 的未覆盖标记）、真实 MSI 安装/升级/卸载与代码签名、真实飞书群/真实 Codex/真实员工数据、两台实体电脑与断网时序、历史二进制旧桌面/旧服务真机升级与回退、C03 汇报正例跨仓端到端（C05）、生产 Halo/PostgreSQL 部署、现场放行（T08）；既有 `tools/check_collaboration.py` 在本机与 main 基线的 G1 失败（非本单改动，见基线说明）。
+
+单内回退措施：移除本节记录与新增的 `docs/COLLAB-RELEASE.md`、`tools/release_policy.py`、`tools/check_release_matrix.py`、`tests/test_release.py`、`tests/fixtures/release_matrix.json`，还原 `tools/freeze.py`、`tools/msi.py`、`tools/release.py`、`tools/verify_release.py`、`tools/group_sandbox.mts`、`tools/check_group.py`、`README.md` 的本单改动；不改既有 B10/M10/M09/1.x 记录，不改 `xinghuan/**` 与 Halo 任何文件。
+
 ## v0.6 首个可用版本（B10）离线验收
 
 范围：只用合成飞书事件、两个 Fake Codex、两个员工设备（另加一名旁观者）、隔离的临时 PostgreSQL 与真实 Halo HTTP 服务；不连接真实飞书、真实 Codex 或任何外网，不发实群消息，也不调用真实模型。脚本为 `tools/check_collaboration.py`（本单新增）。**本记录不构成试点放行**：真实群、真实 Codex、两台实体电脑、权限与断网演练均为待现场。

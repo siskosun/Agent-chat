@@ -111,11 +111,12 @@ def process_tree():
 
 
 @contextmanager
-def sandbox(close_timeout=60, collab=False, room_source=False):
+def sandbox(close_timeout=60, collab=False, room_source=False, profile=None):
     """collab=False, room_source=False keeps the M09 sandbox unchanged. collab=True
     (B10) turns on the Halo collab switch; room_source=True (agentsV2 negotiation)
     injects a synthetic roomSource so the web /rooms routes and room_list never
-    touch the real Feishu API. collab implies room_source."""
+    touch the real Feishu API. collab implies room_source. profile (R01) explicitly
+    selects the server switch profile: "v1" | "agentsV2" | "collab"."""
     if not os.getenv("TEAHOUSE_SOURCE"):
         raise RuntimeError("请设置 TEAHOUSE_SOURCE 指向 Halo 检出目录")
     source = Path(os.environ["TEAHOUSE_SOURCE"]).resolve()
@@ -170,6 +171,7 @@ def sandbox(close_timeout=60, collab=False, room_source=False):
                     "start": True,
                     **({"collab": True} if collab else {}),
                     **({"roomSource": True} if room_source else {}),
+                    **({"profile": profile} if profile is not None else {}),
                 },
                 60,
             )["origin"]

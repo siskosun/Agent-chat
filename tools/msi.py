@@ -4,24 +4,39 @@ Build only with the pinned Windows Python 3.12 toolchain (stdlib msilib)."""
 import msilib as ms
 import re
 import sys
+import tomllib
 import uuid
 from msilib import schema, sequence
 from pathlib import Path
 
 sys.path.insert(0, ".")
+import release_policy as policy
+from release import build_root
+
 from xinghuan import VERSION
 
 BASE = Path(__file__).resolve().parents[1]
+NS = uuid.UUID("5c9dc701-9b81-4334-a4b4-6d1730bf1373")
 SOURCE = BASE / "dist/XinghuanDuet"
 TARGET = BASE / f"dist/XinghuanDuet-{VERSION}-x64.msi"
-NS = uuid.UUID("5c9dc701-9b81-4334-a4b4-6d1730bf1373")
 
 
 def guid(s):
     return "{" + str(uuid.uuid5(NS, s)).upper() + "}"
 
 
-def build():
+def _pyproject_version():
+    data = tomllib.loads((BASE / "pyproject.toml").read_text(encoding="utf-8"))
+    return data["project"]["version"]
+
+
+def build(argv=None):
+    global SOURCE, TARGET
+    out = build_root(argv)
+    errors = policy.validate_version(VERSION, _pyproject_version())
+    assert not errors, errors
+    SOURCE = out / "dist/XinghuanDuet"
+    TARGET = out / "dist" / f"XinghuanDuet-{VERSION}-x64.msi"
     assert (
         ms.AMD64
         and Path.cwd().resolve() == BASE

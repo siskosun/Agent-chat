@@ -15,9 +15,16 @@ assert(first.start === true);
 // collab=false is the original M09 sandbox: no collab switch, no roomSource and
 // the same call() answers byte for byte. check_collaboration.py passes true.
 const collab = first.collab === true;
+// Optional server profile (R01): "v1" turns agentsV2 off, "agentsV2" keeps the collab
+// switch off, "collab" enables collabV1 and drops agentsV2 (existing behaviour).
+const profile = first.profile ?? (collab ? "collab" : "agentsV2");
+assert(
+  profile === "v1" || profile === "agentsV2" || profile === "collab",
+  "未知的 profile: " + profile,
+);
 // Halo W03 gates the agentsV2 room_list probe behind a live bridge, which only
 // exists when the app is given a roomSource. collab implies a roomSource.
-const roomSource = collab || first.roomSource === true;
+const roomSource = collab || profile === "collab" || first.roomSource === true;
 const root = resolve(process.argv[2]);
 assert(process.env.GROUP_TMP === resolve(".") && root !== resolve("."));
 const load = (name: string) => import(pathToFileURL(join(root, name)).href);
@@ -31,9 +38,14 @@ globalThis.fetch = async () => {
   throw Error("network disabled");
 };
 process.env.WB_ROOM_ENABLED = "true";
-if (collab) {
+delete process.env.WB_ROOM_COLLAB_V1;
+delete process.env.WB_ROOM_AGENTS_V2;
+if (profile === "collab") {
   process.env.WB_ROOM_COLLAB_V1 = "true";
-  delete process.env.WB_ROOM_AGENTS_V2;
+} else if (profile === "v1") {
+  process.env.WB_ROOM_AGENTS_V2 = "false";
+} else {
+  process.env.WB_ROOM_AGENTS_V2 = "true";
 }
 const { cluster, port, postgresBin } = await load("ops/postgres.ts");
 process.env.WB_PG_BIN = resolve(
@@ -54,7 +66,8 @@ const env: Record<string, string> = {
   WB_ROOM_ENABLED: "true",
   WB_ROOM_EXCLUSIVE: "true",
 };
-if (collab) env.WB_ROOM_COLLAB_V1 = "true";
+if (profile === "collab") env.WB_ROOM_COLLAB_V1 = "true";
+else if (profile === "v1") env.WB_ROOM_AGENTS_V2 = "false";
 else env.WB_ROOM_AGENTS_V2 = "true";
 let db: any, app: any, bridge: any, dispatcher: any;
 let ids = ["dev", "qa"],

@@ -1,0 +1,400 @@
+{
+  "versions": {
+    "good": [
+      [
+        "1.2.1",
+        "1.2.1"
+      ],
+      [
+        "2.0.0",
+        "2.0.0"
+      ]
+    ],
+    "bad": [
+      [
+        "0.6",
+        "0.6"
+      ],
+      [
+        "v0.6",
+        "v0.6"
+      ],
+      [
+        "1.2.1",
+        "1.2.0"
+      ],
+      [
+        "1.2",
+        "1.2"
+      ]
+    ]
+  },
+  "source": {
+    "must_include": [
+      ".gitignore",
+      "pyproject.toml",
+      "requirements-build.txt",
+      "main.py",
+      "relay.py",
+      "README.md",
+      "tools/group_events.json",
+      "tools/release_policy.py",
+      "tools/check_release_matrix.py",
+      "tools/test_placeholder.py",
+      "tests/test_release.py",
+      "tests/test_core.py",
+      "docs/COLLAB-RELEASE.md",
+      "docs/VERIFICATION.md",
+      "docs/START.txt",
+      "docs/star.ico",
+      "docs/star.png",
+      "docs/licenses/LGPL-3.0.txt",
+      "server/README.md",
+      "server/teahouse-on-ddb20d1.patch",
+      "xinghuan/core.py"
+    ],
+    "forbidden": [
+      "tests/fixtures/release_matrix.json",
+      "tests/fixtures/a.json",
+      "docs/private.key",
+      "tools/run.log",
+      "xinghuan/.local/a.py",
+      "local/state",
+      "build/x.txt",
+      "dist/XinghuanDuet.exe",
+      "__pycache__/x.pyc",
+      "tools/__pycache__/x.pyc",
+      "xinghuan/x.pyc",
+      ".workbuddy/state.json",
+      "TMP=TMPDIR=C:",
+      ".venv/Lib/x.py",
+      "tests/state.db",
+      "docs/.env",
+      "tools/note.jsonl",
+      "tools/x.xhd",
+      "tools/x.lock"
+    ]
+  },
+  "packages": {
+    "desktop_positive": [
+      "XinghuanDuet.exe",
+      "NOTICES.txt",
+      "START.txt",
+      "SCENARIOS.md",
+      "licenses/Python.txt",
+      "licenses/LGPL-3.0.txt",
+      "_internal/python312.dll",
+      "_internal/_cffi_backend.cp312-win_amd64.pyd",
+      "_internal/PySide6/pyside6.abi3.dll",
+      "_internal/PySide6/QtCore.pyd",
+      "_internal/PySide6/QtGui.pyd",
+      "_internal/PySide6/QtWidgets.pyd",
+      "_internal/PySide6/QtNetwork.pyd",
+      "_internal/PySide6/Qt6Core.dll",
+      "_internal/PySide6/Qt6Gui.dll",
+      "_internal/PySide6/Qt6Widgets.dll",
+      "_internal/PySide6/Qt6Network.dll",
+      "_internal/PySide6/Qt6Svg.dll",
+      "_internal/PySide6/Qt6Qml.dll",
+      "_internal/PySide6/plugins/platforms/qwindows.dll",
+      "_internal/PySide6/plugins/platforms/qdirect2d.dll",
+      "_internal/shiboken6/shiboken6.abi3.dll",
+      "_internal/waitress_not_present.txt"
+    ],
+    "relay_positive": [
+      "XinghuanRelay.exe",
+      "NOTICES.txt",
+      "RELAY.md",
+      "licenses/Python.txt",
+      "licenses/LGPL-3.0.txt",
+      "_internal/python312.dll",
+      "_internal/VCRUNTIME140.dll",
+      "_internal/_socket.pyd"
+    ],
+    "negative": [
+      {
+        "id": "desktop-missing-start",
+        "kind": "desktop",
+        "remove": [
+          "START.txt"
+        ],
+        "add": [],
+        "expect": "START.txt"
+      },
+      {
+        "id": "desktop-missing-scenarios",
+        "kind": "desktop",
+        "remove": [
+          "SCENARIOS.md"
+        ],
+        "add": [],
+        "expect": "SCENARIOS.md"
+      },
+      {
+        "id": "desktop-missing-licenses",
+        "kind": "desktop",
+        "remove": [
+          "licenses/Python.txt",
+          "licenses/LGPL-3.0.txt"
+        ],
+        "add": [],
+        "expect": "licenses"
+      },
+      {
+        "id": "desktop-missing-qwindows",
+        "kind": "desktop",
+        "remove": [
+          "_internal/PySide6/plugins/platforms/qwindows.dll"
+        ],
+        "add": [],
+        "expect": "qwindows.dll"
+      },
+      {
+        "id": "desktop-missing-cffi",
+        "kind": "desktop",
+        "remove": [
+          "_internal/_cffi_backend.cp312-win_amd64.pyd"
+        ],
+        "add": [],
+        "expect": "_cffi_backend"
+      },
+      {
+        "id": "desktop-extra-tests-fixtures",
+        "kind": "desktop",
+        "remove": [],
+        "add": [
+          "tests/fixtures/a.json"
+        ],
+        "expect": "禁止目录"
+      },
+      {
+        "id": "desktop-extra-pycache",
+        "kind": "desktop",
+        "remove": [],
+        "add": [
+          "_internal/__pycache__/x.pyc"
+        ],
+        "expect": "__pycache__"
+      },
+      {
+        "id": "desktop-extra-sqlite",
+        "kind": "desktop",
+        "remove": [],
+        "add": [
+          "_internal/rooms.sqlite3"
+        ],
+        "expect": "禁止"
+      },
+      {
+        "id": "desktop-extra-creator-key",
+        "kind": "desktop",
+        "remove": [],
+        "add": [
+          "creator.key"
+        ],
+        "expect": "creator.key"
+      },
+      {
+        "id": "desktop-extra-private-pem",
+        "kind": "desktop",
+        "remove": [],
+        "add": [
+          "_internal/private.pem"
+        ],
+        "expect": "禁止后缀"
+      },
+      {
+        "id": "desktop-extra-env",
+        "kind": "desktop",
+        "remove": [],
+        "add": [
+          "_internal/.env"
+        ],
+        "expect": "包内含禁止文件"
+      },
+      {
+        "id": "desktop-extra-log",
+        "kind": "desktop",
+        "remove": [],
+        "add": [
+          "_internal/debug.log"
+        ],
+        "expect": "禁止后缀"
+      },
+      {
+        "id": "desktop-extra-local-jsonl",
+        "kind": "desktop",
+        "remove": [],
+        "add": [
+          "local/state.jsonl"
+        ],
+        "expect": "未允许"
+      },
+      {
+        "id": "desktop-extra-xhd",
+        "kind": "desktop",
+        "remove": [],
+        "add": [
+          "_internal/x.xhd"
+        ],
+        "expect": "禁止后缀"
+      },
+      {
+        "id": "desktop-extra-tools",
+        "kind": "desktop",
+        "remove": [],
+        "add": [
+          "tools/x.py"
+        ],
+        "expect": "未允许"
+      },
+      {
+        "id": "desktop-waitress",
+        "kind": "desktop",
+        "remove": [],
+        "add": [
+          "_internal/waitress/__init__.py"
+        ],
+        "expect": "waitress"
+      },
+      {
+        "id": "desktop-pil",
+        "kind": "desktop",
+        "remove": [],
+        "add": [
+          "_internal/PIL/Image.py"
+        ],
+        "expect": "PIL"
+      },
+      {
+        "id": "desktop-qt6test-dll",
+        "kind": "desktop",
+        "remove": [],
+        "add": [
+          "_internal/PySide6/Qt6Test.dll"
+        ],
+        "expect": "QtTest"
+      },
+      {
+        "id": "desktop-qttest-pyd",
+        "kind": "desktop",
+        "remove": [],
+        "add": [
+          "_internal/PySide6/QtTest.pyd"
+        ],
+        "expect": "QtTest"
+      },
+      {
+        "id": "desktop-unknown-qt",
+        "kind": "desktop",
+        "remove": [],
+        "add": [
+          "_internal/PySide6/Qt6Foo.dll"
+        ],
+        "expect": "Qt6 模块不在允许集合"
+      },
+      {
+        "id": "desktop-bad-platform",
+        "kind": "desktop",
+        "remove": [],
+        "add": [
+          "_internal/PySide6/plugins/platforms/qwebgl.dll"
+        ],
+        "expect": "平台插件不在允许集合"
+      },
+      {
+        "id": "desktop-extra-positioning",
+        "kind": "desktop",
+        "remove": [],
+        "add": [
+          "_internal/PySide6/Qt6Positioning.dll"
+        ],
+        "expect": "Qt6 模块不在允许集合"
+      },
+      {
+        "id": "relay-pyside6",
+        "kind": "relay",
+        "remove": [],
+        "add": [
+          "_internal/PySide6/Qt6Core.dll"
+        ],
+        "expect": "中转禁止"
+      },
+      {
+        "id": "relay-nacl",
+        "kind": "relay",
+        "remove": [],
+        "add": [
+          "_internal/nacl/_sodium.pyd"
+        ],
+        "expect": "中转禁止"
+      },
+      {
+        "id": "relay-missing-relaydoc",
+        "kind": "relay",
+        "remove": [
+          "RELAY.md"
+        ],
+        "add": [],
+        "expect": "RELAY.md"
+      }
+    ],
+    "sentinel_files": [
+      {
+        "kind": "desktop",
+        "path": "_internal/notes.txt",
+        "content": "这里出现 私密哨兵 合成测试文本"
+      },
+      {
+        "kind": "relay",
+        "path": "NOTICES.txt",
+        "content": "隔离暗号天河猫"
+      }
+    ]
+  },
+  "manifests": {
+    "good": {
+      "XinghuanDuet-1.2.1-x64.zip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "XinghuanRelay-1.2.1-x64.zip": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "XinghuanDuet-1.2.1-source.zip": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "XinghuanDuet-1.2.1-x64.msi": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    },
+    "bad": [
+      {
+        "id": "missing-line",
+        "drop": [
+          "XinghuanDuet-1.2.1-x64.msi"
+        ],
+        "expect": "4 行"
+      },
+      {
+        "id": "extra-line",
+        "set": {
+          "extra.zip": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        },
+        "expect": "4 行"
+      },
+      {
+        "id": "bad-digest",
+        "override": {
+          "XinghuanDuet-1.2.1-x64.zip": "xyz"
+        },
+        "expect": "摘要格式无效"
+      },
+      {
+        "id": "wrong-version",
+        "replace_key": {
+          "XinghuanDuet-1.2.1-x64.zip": "XinghuanDuet-1.2.0-x64.zip"
+        },
+        "expect": "不在预期清单"
+      },
+      {
+        "id": "design-version",
+        "replace_key": {
+          "XinghuanDuet-1.2.1-x64.zip": "XinghuanDuet-0.6-x64.zip"
+        },
+        "expect": "不在预期清单"
+      }
+    ]
+  }
+}
