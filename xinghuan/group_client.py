@@ -11,17 +11,23 @@ from .common import Offline, Problem, check, pack, safe_text, valid_id
 from .core import WAIT_LIMIT
 from .group_inbox import (
     DECIDE_ACTIONS,
+    HOME_OPEN_LIMIT,
     TERMINAL_STATES,
+    HomeBook,
     InboxBook,
     action_payload,
     decide_fields,
     decision_digest,
+    home_projection,
     new_request_id,
     parse_decision,
+    parse_home_inbox,
     parse_inbox,
     parse_receipt,
     reply_text,
+    resume_plan,
     staged_until,
+    valid_home_todo,
 )
 from .group_report import (
     DECIDE_CODES,
@@ -55,6 +61,7 @@ from .group_turn import Draft, GroupTurn, Reason, Status, role_text, validate_jo
 from .tea import Disconnected, Gone, Refused
 from .topic_binding import (
     AVAILABILITY,
+    PRIORITY,
     TopicBook,
     aggregate_availability,
     detect_new_threads,
@@ -68,6 +75,10 @@ WATCH_INTERVAL = 3  # New-session detection is throttled and read-only.
 AVAIL_INTERVAL = 15  # Collab bindings re-read availability at a quiet pace.
 INBOX_INTERVAL = 5  # B05 room_inbox poll spacing per enabled room.
 RECEIPT_INTERVAL = 5  # B05 room_receipt / unresolved decision replay spacing.
+HOME_LIST_INTERVAL = 30  # B13 home todo list read-only poll spacing.
+HOME_AGENTS_INTERVAL = 15  # B13 home room_agents availability poll spacing.
+HOME_INBOX_INTERVAL = 10  # B13 home room_inbox read-only poll spacing.
+HOME_KINDS = ("home_list", "home_agents", "home_inbox")
 REQUEST_TIMEOUT = 15  # A decision without any answer is treated as unknown after this.
 # Fixed refusal texts raised by tea.API.post / Tea.call at the transport or request layer
 # (400/403/422 before any 2xx answer, or no connected device): the server proved it did not
@@ -319,6 +330,9 @@ class GroupClient:
         self.notice = ""
         self.retry = self.due = 0
         self.action = None
+        # B13 home "my todos": explicit local switch; off by default so old flows stay inert.
+        self.home_watch = False
+        self.homebook = HomeBook(self.store, self.now)
         agents = self.store.group_state("agents", "bindings") or {}
         if agents:
             self.protocol = "v2"
@@ -330,8 +344,55 @@ class GroupClient:
 
     def active(self):
         return bool(
-            self.binding or self.pending or self.probing or (self.v2 is not None and self.v2.active())
+            self.binding
+            or self.pending
+            or self.probing
+            or self._home_active()
+            or (self.v2 is not None and self.v2.active())
         )
+
+    def _home_active(self):
+        """Keeps the Service worker ticking at a short interval while the home list is on."""
+        if not (self.home_watch and self.tea.connected and self.tea.info):
+            return False
+        if self.protocol == "v1":
+            return False
+        if self.protocol == "v2" and self.v2 is not None:
+            return bool(self.v2.home_enabled)
+        return True
+
+    def wake(self):
+        """Login/sync succeeded: let the read-only home poll start without bypassing auth."""
+        self.retry = 0
+        self.due = 0
+        if self.v2 is not None:
+            self.v2.retry = 0
+            self.v2.home_due = 0
+            self.v2.due = 0
+
+    def home_revoke(self):
+        """Device revoked/disconnected: clear the current identity's home memory and target."""
+        ident = self.identity
+        if isinstance(ident, list) and len(ident) == 3:
+            try:
+                self.homebook.clear_identity(ident)
+            except Problem:
+                pass
+        self._home_reset_memory()
+
+    def _home_reset_memory(self):
+        if self.v2 is not None:
+            self.v2._home_clear_memory()
+
+    def _home_identity_reset(self, identity):
+        """Employee switched: drop the previous identity's home memory and sealed target."""
+        if not (isinstance(identity, (list, tuple)) and len(identity) == 3):
+            return
+        try:
+            self.homebook.clear_identity(list(identity))
+        except Problem:
+            pass
+        self._home_reset_memory()
 
     def unbind_all(self):
         if self.protocol == "v2":
@@ -341,6 +402,7 @@ class GroupClient:
                 self.v2.command("unbind")
         elif self.binding:
             self.command("unbind")
+        self.home_revoke()
 
     def view(self):
         if self.protocol == "v2":
@@ -356,6 +418,7 @@ class GroupClient:
                 "mode": "review",
                 "switching": False,
                 "busy": True,
+                "home": self._home_view(),
                 "message": "本机已停止，等待核实身份后通知服务器"
                 if b.get("stop")
                 else "尚未核实身份，仅可在本机解绑",
@@ -364,6 +427,7 @@ class GroupClient:
         return deepcopy(
             {
                 "rooms": self.rooms,
+                "home": self._home_view(),
                 "message": self.message or self.notice,
                 "auto": self.auto,
                 "mode": "auto" if self.auto else "review",
@@ -398,6 +462,7 @@ class GroupClient:
             return False
         identity = [d["site"], d["uid"], d["id"]]
         if self.identity != identity:
+            previous = self.identity
             if (
                 self.identity
                 or self.binding
@@ -407,6 +472,9 @@ class GroupClient:
             ):
                 self.turn.reasons.append(Reason.AUTH)
                 self.reset()
+            if previous is not None and previous != identity:
+                # Employee or device changed: drop the previous identity's home target and rows.
+                self._home_identity_reset(previous)
             self.identity = identity
         return True
 
@@ -417,6 +485,8 @@ class GroupClient:
             self.save()
         if self.v2 is not None:
             self.v2.reset(message)
+        else:
+            self._home_reset_memory()
         self.rooms = []
         self.auto = False
         self.auto_fence = None
@@ -430,6 +500,64 @@ class GroupClient:
         # re-probes agentsV2, and falls back to the legacy list when unsupported.
         if self.protocol == "v1" and not (self.v2 is not None and self.v2.bindings):
             self.protocol = None
+
+    # -- B13 home "my todos" (local switch, read-only polling, navigation only) -------
+
+    def _home_watch_cmd(self, args):
+        on = args.get("on")
+        check(type(on) is bool, "无效的首页待办开关")
+        self.home_watch = on
+        if self.v2 is not None:
+            self.v2.home_enabled = on
+            if on:
+                self.v2.home_due = 0
+                self.v2.retry = 0
+                self.v2.due = 0
+            else:
+                self.v2._home_clear_memory(keep_open=True)
+        if on:
+            self.due = 0
+            self.retry = 0
+
+    def _home_refresh_cmd(self):
+        check(self.authorize(), "请先连接星环茶室")
+        if self.protocol == "v2" and self.v2 is not None:
+            self.v2.home_due = 0
+            for meta in self.v2.home_rooms.values():
+                meta["agents_due"] = 0
+                meta["inbox_due"] = 0
+                meta["blocked_until_list"] = False
+            self.v2.due = 0
+            return
+        if self.home_watch and not self.pending:
+            self.due = 0
+
+    def _home_open_cmd(self, args):
+        check(not self.stopped(), "本机已停止")
+        room_id, todo_id = args.get("roomId"), args.get("todoId")
+        check(valid_id(room_id) and valid_id(todo_id), "待办标识无效")
+        if not self.authorize():
+            # Not connected yet: only guide the employee to the existing login button.
+            return {"stage": "login", "roomId": room_id, "todoId": todo_id, "missing": ["login"]}
+        if self.protocol != "v2" or self.v2 is None:
+            raise Problem("待办已变化，请刷新")
+        return self.v2._home_open(room_id, todo_id, key=args.get("key"))
+
+    def _home_view(self):
+        if self.protocol == "v2" and self.v2 is not None:
+            return self.v2._home_view()
+        connected = bool(self.tea.connected and self.tea.info)
+        notice = "当前服务端未启用话题协作，首页待办不可用" if self.protocol == "v1" else ""
+        return {
+            "enabled": False,
+            "supported": False,
+            "connected": connected,
+            "offline": False,
+            "rows": [],
+            "open": None,
+            "restore": None,
+            "notice": notice,
+        }
 
     def invalidate(self):
         b = self.binding
@@ -513,6 +641,12 @@ class GroupClient:
         return self.auto and job["jobId"] != self.auto_fence
 
     def command(self, op, **args):
+        if op == "home_watch":
+            return self._home_watch_cmd(args)
+        if op == "home_refresh":
+            return self._home_refresh_cmd()
+        if op == "home_open":
+            return self._home_open_cmd(args)
         if self.protocol == "v2":
             return self.v2.command(op, **args)
         check(op not in TOPIC_OPS and op not in TODO_OPS and op not in REPORT_OPS, "请先刷新房间")
@@ -640,6 +774,17 @@ class GroupClient:
         if self.stopped() or not self.authorize():
             return
         b = self.binding
+        if (
+            self.home_watch
+            and self.protocol is None
+            and not b
+            and not self.pending
+            and self.now() >= self.due
+        ):
+            # Home list needs the agentsV2 protocol; probe read-only once, never auto-bind.
+            self.probing = True
+            self.request("room_list", agentsV2=True)
+            return
         if b and self.now() * 1000 >= b["expiresAtMs"]:
             self.reset("房间已到期")
             return
@@ -728,6 +873,12 @@ class GroupClient:
                     self.rooms = []
                     self.v2 = AgentsClient(self, {}, rooms)
                     self.v2._handle_list(data)
+                    if self.home_watch:
+                        self.v2.home_enabled = True
+                        self.v2.home_due = 0
+                        # The home poll reads collab rows itself (collabV1); drop the plain
+                        # list follow-up so a home-only resume sends only the documented reads.
+                        self.v2.queue = [q for q in self.v2.queue if q.get("kind") != "agents"]
                     return
                 # The server answered the probe with its V1 list (V2 switched off).
             self.protocol = "v1"
@@ -975,6 +1126,18 @@ class AgentsClient:
         self.report_notes = {}  # binding key -> last report message
         self.report_verified = {}  # roomId -> {reportId: verification result}; never persisted
         self.report_fresh = set()  # rooms whose report authorisation was re-read in this process
+        # B13 home "my todos": memory-only rows and room state; only home_open is sealed.
+        self.homebook = HomeBook(self.store, self.now)
+        self.home_enabled = False  # explicit local switch; off unless home_watch was turned on
+        self.home_rows = {}  # roomId -> [minimal projection rows]
+        self.home_rooms = {}  # roomId -> room metadata, availability rows and poll timers
+        self.home_due = 0
+        self.home_open = None  # cached sealed home_open target for the current identity
+        self.home_open_loaded = False
+        self.home_offline = False
+        self.home_notice = ""
+        self.home_restore = None  # one-shot navigation hint after a restart
+        self.home_restore_done = False
         self.restore()
 
     def restore(self):
@@ -993,6 +1156,18 @@ class AgentsClient:
         self.report_notes = {}
         self.report_verified = {}
         self.report_fresh = set()
+        # Home rows and restore hints are memory-only: after a restart only the sealed
+        # home_open target survives and is re-validated against a fresh read-only poll.
+        self.home_rows = {}
+        self.home_rooms = {}
+        self.home_offline = False
+        self.home_notice = ""
+        self.home_restore = None
+        self.home_restore_done = False
+        self.home_open = None
+        self.home_open_loaded = False
+        self.home_due = 0
+        self.retry = self.due = 0
         for b in self.bindings.values():
             b.pop("switch", None)
             b.pop("action", None)
@@ -1044,7 +1219,16 @@ class AgentsClient:
                     self.report_decide_due[room] = 0
 
     def active(self):
-        return bool(self.bindings or self.pending or self.queue or self._reports_active())
+        return bool(
+            self.bindings
+            or self.pending
+            or self.queue
+            or self._home_active()
+            or self._reports_active()
+        )
+
+    def _home_active(self):
+        return bool(self.home_enabled and self.tea.connected and self.tea.info)
 
     def _reports_active(self):
         for b in self.bindings.values():
@@ -1109,6 +1293,21 @@ class AgentsClient:
         self.report_notes = {}
         self.report_verified = {}
         self.report_fresh = set()
+        ident = self._home_identity()
+        if ident is not None:
+            try:
+                self.homebook.clear_identity(ident)
+            except Problem:
+                pass
+        self.home_rows = {}
+        self.home_rooms = {}
+        self.home_due = 0
+        self.home_offline = False
+        self.home_notice = ""
+        self.home_restore = None
+        self.home_restore_done = False
+        self.home_open = None
+        self.home_open_loaded = False
         self.message = message
         self.notice = ""
         self.retry = self.due = 0
@@ -1337,10 +1536,65 @@ class AgentsClient:
         del b["retiring"]
         return Status.DISCARDED
 
+    def _identity_availability(self, identity):
+        """One employee/device across every topic and room: any non-online row wins, fail closed."""
+        if not (isinstance(identity, list) and len(identity) == 3):
+            return None
+        values = []
+        found = False
+
+        def take(value):
+            nonlocal found
+            if value not in AVAILABILITY:
+                return False
+            values.append(value)
+            found = True
+            return True
+
+        for rows in self.server.values():
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if isinstance(row, dict) and "availability" in row and not take(row.get("availability")):
+                    return None
+        for b in self.bindings.values():
+            if not (b.get("collab") and b.get("identity") == identity and not b.get("pending")):
+                continue
+            rows = b.get("rows")
+            if rows:
+                for row in rows:
+                    if not take(row.get("availability") if isinstance(row, dict) else None):
+                        return None
+            elif not take(b.get("availability")):
+                return None
+        if self._home_identity() == list(identity):
+            for meta in self.home_rooms.values():
+                rows = meta.get("rows")
+                if not rows:
+                    continue
+                for row in rows:
+                    if not take(row.get("availability") if isinstance(row, dict) else None):
+                        return None
+        if not found:
+            return None
+        seen = set(values)
+        if seen == {"online"}:
+            return "online"
+        for value in PRIORITY:
+            if value in seen:
+                return value
+        return None
+
     def _gated(self, b):
-        return bool(b.get("collab")) and (
-            b.get("availability") != "online" or bool(b.get("gated"))
-        )
+        if not b.get("collab"):
+            return False
+        if b.get("availability") != "online" or b.get("gated"):
+            return True
+        aggregate = self._identity_availability(b.get("identity"))
+        if aggregate is None:
+            # No collab rows anywhere: keep the single-binding behaviour (own value only).
+            return False
+        return aggregate != "online"
 
     def _round_tid(self, b):
         """Non-collab bindings always use b["tid"]; collab bindings use this round's session."""
@@ -1590,10 +1844,25 @@ class AgentsClient:
             return
         self._schedule_inbox()
         self._schedule_reports()
+        self._schedule_home()
         if self.queue:
             item = self.queue.pop(0)
             if item["kind"] == "list":
                 self._submit("room_list", {"agentsV2": True}, {"kind": "list", "quiet": False})
+            elif item["kind"] == "home_list":
+                self._submit("room_list", {"agentsV2": True}, {"kind": "home_list", "quiet": True})
+            elif item["kind"] == "home_agents":
+                self._submit(
+                    "room_agents",
+                    {"roomId": item["roomId"], "agentsV2": True, "collabV1": True},
+                    {"kind": "home_agents", "roomId": item["roomId"], "quiet": True},
+                )
+            elif item["kind"] == "home_inbox":
+                self._submit(
+                    "room_inbox",
+                    {"roomId": item["roomId"], "agentsV2": True, "collabV1": True},
+                    {"kind": "home_inbox", "roomId": item["roomId"], "quiet": True},
+                )
             elif item["kind"] == "probe":
                 self._submit(
                     "room_agents",
@@ -1775,6 +2044,11 @@ class AgentsClient:
             self.retry = min(30, self.retry * 2 or 3)
             self.due = self.now() + self.retry
             kind = ctx.get("kind")
+            if self.home_enabled and self._home_active():
+                # Any transport failure means the cached home rows may be stale too, even
+                # when the failing call belonged to the room inbox or a report.
+                self.home_offline = True
+                self.home_notice = "网络异常，待办列表可能不是最新"
             if kind in REPORT_QUEUE_KINDS:
                 # Report calls classify transport uncertainty per op (submit/decide unknown,
                 # receipt/get only back off) and never resend with a new key.
@@ -1782,6 +2056,8 @@ class AgentsClient:
             elif kind == "decide":
                 # Transport uncertainty: keep the exact request id and payload for replay.
                 self._decide_unknown(ctx)
+            elif kind in HOME_KINDS:
+                self._home_failed(op, ctx, exc)
             elif kind == "inbox":
                 self.inbox_due[ctx.get("roomId")] = self.now() + INBOX_INTERVAL
             elif kind == "receipt":
@@ -1945,6 +2221,8 @@ class AgentsClient:
             self._receipt_failed(ctx, exc)
         elif kind in REPORT_QUEUE_KINDS:
             self._report_failed(op, ctx, exc)
+        elif kind in HOME_KINDS:
+            self._home_failed(op, ctx, exc)
 
     def _remove(self, b, message=""):
         key = b["key"]
@@ -1992,16 +2270,31 @@ class AgentsClient:
             self._handle_report_receipt(data, ctx)
         elif kind == "report_decide":
             self._handle_report_decide(data, ctx)
+        elif kind == "home_list":
+            self._handle_home_list(data, ctx)
+        elif kind == "home_agents":
+            self._handle_home_agents(data, ctx)
+        elif kind == "home_inbox":
+            self._handle_home_inbox(data, ctx)
 
     def _handle_list(self, data):
         rooms = data.get("rooms")
         check(isinstance(data, dict) and data.get("agentsV2") is True and v2_rooms(rooms), "房间格式错误")
         self.rooms = [{k: r[k] for k in ("roomId", "label", "state", "revision", "expiresAtMs")} for r in rooms]
         ids = {r["roomId"] for r in self.rooms}
+        stale = [rid for rid in self.server if rid not in ids]
+        dropped = False
         for b in list(self.bindings.values()):
             if b["roomId"] not in ids:
                 self._drop(b, "房间已结束或已移出，本机绑定已移除")
+                dropped = True
+        for rid in stale:
+            self.server.pop(rid, None)
         self.queue = [q for q in self.queue if q["kind"] not in ("list", "agents")]
+        if self.home_enabled or self.home_rooms:
+            self._home_apply_rooms(self.rooms)
+        if stale or dropped:
+            self._reapply_online_availability()
         for r in self.rooms:
             self.queue.append({"kind": "agents", "roomId": r["roomId"]})
         self.message = "请选择已加入的房间" if self.rooms else "尚无房间，请先在群里加入"
@@ -2162,17 +2455,67 @@ class AgentsClient:
 
     def _apply_availability(self, b):
         availability = b.get("availability")
-        if availability == "online" and not b.get("gated"):
-            return
-        if availability == "online":
+        ident = b.get("identity")
+        aggregate = self._identity_availability(ident) if b.get("collab") else None
+        cross = availability == "online" and aggregate not in (None, "online")
+        if availability == "online" and not cross and not b.get("gated"):
+            pass
+        elif availability == "online" and not cross and b.get("gated"):
             b.pop("gated", None)
             self._note(b["key"], message="设备已在线，请求可继续确认", notice="")
+        else:
+            # Stop new generation and clear the one-time auto consent; keep the pending request.
+            b["auto"] = False
+            b["auto_fence"] = None
+            if availability != "online":
+                b["gated"] = availability or "unknown"
+                self._note(b["key"], message=gate_message(availability), notice="")
+            else:
+                if b.get("gated") != aggregate:
+                    b["gated"] = aggregate
+                    self._note(
+                        b["key"],
+                        message="另一话题/房间显示本机离线或待核对，已停止新生成，请求已保留",
+                        notice="",
+                    )
+        if not b.get("collab"):
             return
-        # Stop new generation and clear the one-time auto consent; keep the pending request.
-        b["auto"] = False
-        b["auto_fence"] = None
-        b["gated"] = availability or "unknown"
-        self._note(b["key"], message=gate_message(availability), notice="")
+        # Keep the other topics/rooms of the same identity in step (gate only; records stay).
+        for other in self.bindings.values():
+            if other is b or not other.get("collab") or other.get("identity") != ident:
+                continue
+            if aggregate in ("offline", "rechecking", "revoked"):
+                other["auto"] = False
+                other["auto_fence"] = None
+                if other.get("availability") == "online" and other.get("gated") != aggregate:
+                    other["gated"] = aggregate
+                    self._note(
+                        other["key"],
+                        message="另一话题/房间显示本机离线或待核对，已停止新生成，请求已保留",
+                        notice="",
+                    )
+            elif aggregate == "online" and other.get("availability") == "online":
+                if other.get("gated") in ("offline", "rechecking", "revoked"):
+                    other.pop("gated", None)
+                    self._note(other["key"], message="设备已在线，请求可继续确认", notice="")
+
+    def _reapply_online_availability(self):
+        """Re-aggregate after room rows are gone: lift the cross-topic gate on online bindings."""
+        changed = False
+        for b in self.bindings.values():
+            if not (b.get("collab") and not b.get("pending") and b.get("availability") == "online"):
+                continue
+            before = (b.get("gated"), b.get("auto"), b.get("auto_fence"))
+            self._apply_availability(b)
+            if (b.get("gated"), b.get("auto"), b.get("auto_fence")) != before:
+                changed = True
+        if changed:
+            self._save()
+
+    def _forget_server_room(self, room_id):
+        """Drop cached rows of a removed/ended/404 room so they never gate other rooms' topics."""
+        self.server.pop(room_id, None)
+        self._reapply_online_availability()
 
     def _finish_fresh(self, room_id):
         for b in list(self.bindings.values()):
@@ -3445,7 +3788,14 @@ class AgentsClient:
                     (x for x in self.bindings.values() if x.get("roomId") == room_id and x.get("collab")),
                     None,
                 )
-                if b is None or b.get("availability") != "online" or b.get("stop") or b.get("halted"):
+                if b is None or b.get("stop") or b.get("halted"):
+                    continue
+                availability = b.get("availability")
+                if led.get("action") == "useAgent":
+                    allowed = availability == "online" and not self._gated(b)
+                    if not allowed:
+                        continue
+                elif availability not in ("online", "offline", "rechecking"):
                     continue
                 out.append(request_id)
             return out
@@ -3809,6 +4159,9 @@ class AgentsClient:
             self.inbox.put_room_unlocked(identity, room_id, available=True)
             purged = self.inbox.purge_room_unlocked(identity, room_id, now, self._device_until_ms())
         self.inbox_waiting[room_id] = inbox["waiting"]
+        if self.home_enabled or room_id in self.home_rooms:
+            self._home_consume_inbox(room_id, inbox["todos"])
+            self._home_maybe_restore(room_id)
         self.inbox_due[room_id] = now + INBOX_INTERVAL
         if changes["revision"]:
             self._clear_auto_once(room=room_id)
@@ -4436,6 +4789,17 @@ class AgentsClient:
         if on:
             check(args.get("confirm") is True, "开启仅一次自动需再次确认")
             check("useAgent" in todo["actions"], "当前状态不可交由本机 Agent 代答")
+            availability = b.get("availability")
+            if availability != "online":
+                raise Problem(gate_message(availability))
+            aggregate = self._identity_availability(b.get("identity"))
+            if aggregate != "online":
+                raise Problem(
+                    gate_message(aggregate)
+                    if aggregate in ("offline", "rechecking", "revoked")
+                    else "设备状态待核对，请刷新后再试"
+                )
+            check(not b.get("gated"), "设备状态待核对，请刷新后再试")
             self._todo_purge(identity)
             self.auto_once = (room_id, todo_id)
             self._note(
@@ -4469,8 +4833,19 @@ class AgentsClient:
         now = self.now()
         check(rec.get("enabled") and rec.get("available"), "本房待办未开启或服务端不可用")
         check(rec.get("state") == "active", "房间已暂停或已结束，暂停期间不提交")
-        check(b.get("availability") == "online", gate_message(b.get("availability")))
-        check(not b.get("gated"), "设备状态待核对，请刷新后再试")
+        availability = b.get("availability")
+        aggregate = self._identity_availability(b.get("identity"))
+        if availability == "online" and aggregate not in (None, "online"):
+            # Another topic/room of this employee reports the device offline, rechecking
+            # or revoked: manual reply/later stays for offline/rechecking, never for revoked.
+            availability = aggregate if aggregate in AVAILABILITY else "unknown"
+        # Offline/rechecking keeps manual actions (reply/later/decline/withdraw); AI stays off.
+        check(
+            availability in ("online", "offline", "rechecking"),
+            gate_message(availability) if availability == "revoked" else "设备状态待核对，请刷新后再试",
+        )
+        if action == "useAgent" and availability != "online":
+            raise Problem(gate_message(availability))
         device_cut = self._device_until_ms()
         check(now * 1000 < todo["expiresAtMs"], "待办已过期")
         check(not rec.get("expiresAtMs") or now * 1000 < rec["expiresAtMs"], "房间已到期")
@@ -4504,6 +4879,14 @@ class AgentsClient:
             payload = action_payload("reply", text=normalized)
         elif action == "useAgent":
             check(text is None, "代答请求无效")
+            aggregate = self._identity_availability(b.get("identity"))
+            if aggregate != "online":
+                raise Problem(
+                    gate_message(aggregate)
+                    if aggregate in ("offline", "rechecking", "revoked")
+                    else "设备状态待核对，请刷新后再试"
+                )
+            check(not b.get("gated"), "设备状态待核对，请刷新后再试")
             eligible = self._eligible_agents(b, todo)
             check(len(eligible) >= 1, "本人本房没有在线的本机 Agent 可代答")
             if len(eligible) > 1:
@@ -6339,6 +6722,560 @@ class AgentsClient:
         }
         return out
 
+    # -- B13 home "my todos": read-only polling, minimal rows, navigation only ---------
+
+    def _home_identity(self):
+        g = self.g
+        ident = g.identity
+        if (
+            self.tea.info
+            and isinstance(ident, list)
+            and len(ident) == 3
+            and all(type(x) is str and x for x in ident)
+        ):
+            return list(ident)
+        return None
+
+    def _home_load_open(self):
+        if self.home_open_loaded:
+            return
+        ident = self._home_identity()
+        if ident is None:
+            return
+        self.home_open_loaded = True
+        try:
+            self.home_open = self.homebook.open_target(ident)
+        except Problem:
+            self.home_open = None
+        if self.home_open is not None:
+            self.home_due = 0
+
+    def _home_clear_open(self):
+        ident = self._home_identity()
+        self.home_open = None
+        if ident is None:
+            return
+        try:
+            with self.store.group_write():
+                self.homebook.clear_open_unlocked(ident)
+        except Problem:
+            pass
+
+    def _home_clear_memory(self, keep_open=False):
+        self.home_rows = {}
+        self.home_rooms = {}
+        self.home_due = 0
+        self.home_offline = False
+        self.home_notice = ""
+        self.home_restore = None
+        self.queue = [q for q in self.queue if q.get("kind") not in HOME_KINDS]
+
+    def _home_drop_room(self, room_id):
+        self.home_rows.pop(room_id, None)
+        self.home_rooms.pop(room_id, None)
+        self._forget_server_room(room_id)
+        self.queue = [
+            q
+            for q in self.queue
+            if not (q.get("roomId") == room_id and q.get("kind") in ("home_agents", "home_inbox"))
+        ]
+        if self.home_open and self.home_open.get("roomId") == room_id:
+            self._home_clear_open()
+        if self.home_restore and self.home_restore.get("roomId") == room_id:
+            self.home_restore = None
+
+    def _home_apply_rooms(self, rooms):
+        now_ms = int(self.now() * 1000)
+        by_id = {r["roomId"]: r for r in rooms}
+        for rid in list(self.home_rooms):
+            r = by_id.get(rid)
+            if r is None or now_ms >= r.get("expiresAtMs", 0):
+                self._home_drop_room(rid)
+        for r in rooms:
+            rid = r["roomId"]
+            meta = self.home_rooms.get(rid)
+            if meta is None:
+                meta = {
+                    "collab": False,
+                    "available": True,
+                    "agents_due": 0,
+                    "inbox_due": 0,
+                    "rows": None,
+                    "blocked_until_list": False,
+                }
+                self.home_rooms[rid] = meta
+            meta.update(
+                label=r["label"],
+                state=r["state"],
+                revision=r["revision"],
+                expiresAtMs=r["expiresAtMs"],
+                available=True,
+                blocked_until_list=False,
+            )
+
+    def _schedule_home(self):
+        if not self.home_enabled or not self._home_active():
+            return
+        ident = self._home_identity()
+        if ident is None:
+            return
+        self._home_load_open()
+        now = self.now()
+
+        def queued(kind, room_id=None):
+            if self.pending and self.pending[1].get("kind") == kind and (
+                room_id is None or self.pending[1].get("roomId") == room_id
+            ):
+                return True
+            return any(
+                q.get("kind") == kind and (room_id is None or q.get("roomId") == room_id)
+                for q in self.queue
+            )
+
+        if now >= self.home_due and not queued("home_list"):
+            self.home_due = now + HOME_LIST_INTERVAL
+            self.queue.append({"kind": "home_list", "quiet": True})
+        rooms = {r["roomId"]: r for r in self.rooms}
+        for rid, meta in list(self.home_rooms.items()):
+            r = rooms.get(rid)
+            if r is None or int(now * 1000) >= r.get("expiresAtMs", 0):
+                continue
+            if meta.get("blocked_until_list") or not meta.get("available", True):
+                continue
+            probing = bool(
+                self.pending
+                and self.pending[1].get("kind") == "probe"
+                and self.pending[1].get("roomId") == rid
+            )
+            if now >= meta.get("agents_due", 0) and not queued("home_agents", rid) and not probing:
+                meta["agents_due"] = now + HOME_AGENTS_INTERVAL
+                self.queue.append({"kind": "home_agents", "roomId": rid, "quiet": True})
+            if not meta.get("collab"):
+                continue
+            if now >= meta.get("inbox_due", 0):
+                dup = queued("home_inbox", rid) or queued("inbox", rid)
+                if not dup:
+                    meta["inbox_due"] = now + HOME_INBOX_INTERVAL
+                    self.queue.append({"kind": "home_inbox", "roomId": rid, "quiet": True})
+
+    def _handle_home_list(self, data, ctx):
+        rooms = data.get("rooms") if isinstance(data, dict) else None
+        check(
+            isinstance(data, dict) and data.get("agentsV2") is True and v2_rooms(rooms),
+            "房间格式错误",
+        )
+        self.rooms = [{k: r[k] for k in V2_ROOM_KEYS} for r in rooms]
+        self._home_apply_rooms(self.rooms)
+        self.home_offline = False
+        self.home_notice = ""
+        self.home_due = self.now() + HOME_LIST_INTERVAL
+
+    def _handle_home_agents(self, data, ctx):
+        check(
+            isinstance(data, dict) and data.get("agentsV2") is True and isinstance(data.get("agents"), list),
+            "房间格式错误",
+        )
+        room_id = ctx.get("roomId")
+        check(valid_id(room_id), "房间格式错误")
+        now = self.now()
+        meta = self.home_rooms.get(room_id)
+        if meta is None:
+            meta = {
+                "collab": False,
+                "available": True,
+                "agents_due": 0,
+                "inbox_due": 0,
+                "rows": None,
+                "blocked_until_list": False,
+            }
+            self.home_rooms[room_id] = meta
+        meta["available"] = True
+        meta["agents_due"] = now + HOME_AGENTS_INTERVAL
+        if data.get("collabV1") is True:
+            rows = [parse_agent_row(a) for a in data["agents"]]
+            self.server[room_id] = rows
+            self.collab.add(room_id)
+            meta["collab"] = True
+            meta["rows"] = rows
+            meta["inbox_due"] = 0
+        else:
+            agents = []
+            for a in data["agents"]:
+                check(
+                    isinstance(a, dict)
+                    and set(a) == V2_AGENT_KEYS
+                    and valid_id(a["agentId"])
+                    and a["alias"] in ALIASES
+                    and type(a["roleText"]) is str
+                    and isinstance(a["state"], str)
+                    and type(a["position"]) is int
+                    and type(a["boundHere"]) is bool
+                    and type(a["legacy"]) is bool,
+                    "房间格式错误",
+                )
+                agents.append(a)
+            self.server[room_id] = agents
+            meta["collab"] = False
+            meta["rows"] = None
+            self.home_rows.pop(room_id, None)
+        self.home_offline = False
+        if self.home_notice == "网络异常，待办列表可能不是最新":
+            self.home_notice = ""
+        for b in self.bindings.values():
+            if b.get("roomId") == room_id and b.get("collab") and not b.get("pending"):
+                self._apply_availability(b)
+
+    def _handle_home_inbox(self, data, ctx):
+        room_id = ctx.get("roomId")
+        check(valid_id(room_id), "待办身份无效")
+        check(self._home_identity() is not None, "待办身份无效")
+        inbox = parse_home_inbox(data)
+        self._home_consume_inbox(room_id, inbox["invitations"])
+        meta = self.home_rooms.get(room_id)
+        if meta is not None:
+            meta["available"] = True
+            meta["inbox_due"] = self.now() + HOME_INBOX_INTERVAL
+        self.home_offline = False
+        if self.home_notice == "网络异常，待办列表可能不是最新":
+            self.home_notice = ""
+        self._home_maybe_restore(room_id)
+
+    def _home_consume_inbox(self, room_id, todos):
+        ident = self._home_identity()
+        if ident is None:
+            return
+        now_ms = int(self.now() * 1000)
+        meta = self.home_rooms.get(room_id) or {}
+        label = meta.get("label", "")
+        room = next((r for r in self.rooms if r["roomId"] == room_id), None)
+        if room is not None:
+            label = room["label"]
+        rows = []
+        for todo in todos:
+            if not valid_home_todo(todo, ident, now_ms):
+                continue
+            proj = home_projection(todo, label, now_ms)
+            if proj is not None:
+                rows.append(proj)
+        rows.sort(key=lambda x: (x["expiresAtMs"], x.get("roomShort", ""), x["todoId"]))
+        omitted = len(rows) > HOME_OPEN_LIMIT
+        rows = rows[:HOME_OPEN_LIMIT]
+        self.home_rows[room_id] = rows
+        if omitted:
+            self.home_notice = "待办较多，仅显示最近到期的 50 条"
+        opened = self.home_open
+        if (
+            opened
+            and opened.get("roomId") == room_id
+            and not any(r["todoId"] == opened.get("todoId") for r in rows)
+        ):
+            # Invitation withdrawn/declined/expired/done or no longer owned: drop target.
+            self._home_clear_open()
+            if self.home_restore and self.home_restore.get("roomId") == room_id:
+                self.home_restore = None
+
+    def _home_maybe_restore(self, room_id):
+        opened = self.home_open
+        if self.home_restore_done or not opened or opened.get("roomId") != room_id:
+            return
+        ident = self._home_identity()
+        row = next(
+            (r for r in self.home_rows.get(room_id, []) if r["todoId"] == opened.get("todoId")),
+            None,
+        )
+        if row is None or ident is None:
+            return
+        self.home_restore_done = True
+        candidates = self._home_candidates(room_id, row["topicId"])
+        if len(candidates) == 1:
+            stage = "review"
+        elif candidates:
+            stage = "choose"
+        else:
+            stage = "session"
+        self.home_restore = {"roomId": room_id, "todoId": row["todoId"], "stage": stage}
+
+    def _home_room_gone(self, room_id):
+        self.home_rows.pop(room_id, None)
+        meta = self.home_rooms.get(room_id)
+        if meta is not None:
+            meta.update(available=False, collab=False, rows=None, blocked_until_list=True)
+        self._forget_server_room(room_id)
+        self.queue = [
+            q
+            for q in self.queue
+            if not (q.get("roomId") == room_id and q.get("kind") in ("home_agents", "home_inbox"))
+        ]
+        if self.home_open and self.home_open.get("roomId") == room_id:
+            self._home_clear_open()
+        if self.home_restore and self.home_restore.get("roomId") == room_id:
+            self.home_restore = None
+
+    def _home_failed(self, op, ctx, exc):
+        kind = ctx.get("kind")
+        room_id = ctx.get("roomId")
+        if isinstance(exc, Gone):
+            if room_id:
+                self._home_room_gone(room_id)
+            return
+        if isinstance(exc, (Offline, OSError)):
+            self.home_offline = True
+            self.home_notice = "网络异常，待办列表可能不是最新"
+            return
+        # Protocol mismatch / malformed answer: fail closed, never invent rows or retry-loop.
+        self.home_notice = "待办数据格式异常，已暂停显示"
+        if kind == "home_list" or not room_id:
+            self.home_rows = {}
+            for meta in self.home_rooms.values():
+                meta["rows"] = None
+                meta["blocked_until_list"] = True
+            self.home_due = self.now() + HOME_LIST_INTERVAL
+        else:
+            self._home_room_gone(room_id)
+            self.home_notice = "待办数据格式异常，已暂停显示"
+
+    def _home_candidates(self, room_id, topic_id):
+        ident = self._home_identity()
+        out = []
+        if ident is None:
+            return out
+        client = self.g.engine.client
+        now_ms = int(self.now() * 1000)
+        for key in sorted(self.bindings):
+            b = self.bindings[key]
+            if not (b.get("roomId") == room_id and b.get("collab")):
+                continue
+            if b.get("identity") != ident:
+                continue
+            if b.get("pending") or b.get("stop") or b.get("halted"):
+                continue
+            agent_id = b.get("agentId")
+            if not agent_id:
+                continue
+            expected = [*ident, room_id, agent_id, topic_id]
+            rec = self.book.get(ident, room_id, agent_id, topic_id, clean=False)
+            tid = None
+            if rec is not None and now_ms < rec.get("expiresAtMs", 0):
+                tid = rec.get("tid")
+            elif topic_id in (b.get("topicIds") or []):
+                tid = b.get("runTid") or b.get("tid")
+            if not tid or not valid_id(tid):
+                continue
+            if self.store.group_state("thread_topic", tid) != expected:
+                continue
+            try:
+                title, turns = client.snapshot(tid)
+            except (Problem, OSError, KeyError, TypeError, ValueError):
+                continue
+            if not turns or turns[0].get("status") != "completed" or not valid_id(turns[0].get("id")):
+                continue
+            out.append(
+                {
+                    "key": key,
+                    "agentId": agent_id,
+                    "alias": b.get("alias", ""),
+                    "tid": tid,
+                    "title": title if type(title) is str else "",
+                }
+            )
+        return out
+
+    def _home_topic_bindings(self, room_id, topic_id):
+        ident = self._home_identity()
+        if ident is None:
+            return []
+        return [
+            b
+            for b in self.bindings.values()
+            if b.get("roomId") == room_id
+            and b.get("collab")
+            and b.get("identity") == ident
+            and not b.get("pending")
+            and not b.get("stop")
+            and not b.get("halted")
+            and topic_id in (b.get("topicIds") or [])
+        ]
+
+    def _home_row_stage(self, row):
+        if not (self.tea.connected and self.tea.info):
+            return "login"
+        if self._identity_availability(self.g.identity) == "revoked":
+            return "blocked"
+        count = len(self._home_topic_bindings(row["roomId"], row["topicId"]))
+        if count == 0:
+            return "session"
+        return "review" if count == 1 else "choose"
+
+    def _home_view(self):
+        ident = self._home_identity()
+        connected = bool(self.tea.connected and self.tea.info)
+        out = {
+            "enabled": bool(self.home_enabled),
+            "supported": True,
+            "connected": connected,
+            "offline": bool(self.home_offline),
+            "rows": [],
+            "open": None,
+            "restore": None,
+            "notice": self.home_notice,
+        }
+        if ident is None:
+            if self.home_restore:
+                out["restore"] = dict(self.home_restore)
+                self.home_restore = None
+            return out
+        self._home_load_open()
+        now_ms = int(self.now() * 1000)
+        rows = []
+        for rid in sorted(self.home_rows):
+            meta = self.home_rooms.get(rid) or {}
+            if meta.get("expiresAtMs") and now_ms >= meta["expiresAtMs"]:
+                continue
+            for row in self.home_rows[rid]:
+                if now_ms >= row.get("expiresAtMs", 0):
+                    continue
+                item = dict(row)
+                item["opened"] = bool(
+                    self.home_open
+                    and self.home_open.get("roomId") == rid
+                    and self.home_open.get("todoId") == row["todoId"]
+                )
+                item["stage"] = self._home_row_stage(row)
+                rows.append(item)
+        rows.sort(key=lambda x: (x["expiresAtMs"], x.get("roomShort", ""), x["todoId"]))
+        omitted = len(rows) > HOME_OPEN_LIMIT
+        rows = rows[:HOME_OPEN_LIMIT]
+        out["rows"] = rows
+        if omitted:
+            out["notice"] = out["notice"] or "待办较多，仅显示最近到期的 50 条"
+        opened = self.home_open
+        if opened and opened.get("roomId") and opened.get("todoId"):
+            out["open"] = {"roomId": opened["roomId"], "todoId": opened["todoId"]}
+        if self.home_restore:
+            out["restore"] = dict(self.home_restore)
+            self.home_restore = None
+        return out
+
+    def _home_open(self, room_id, todo_id, key=None):
+        g = self.g
+        ident = self._home_identity()
+        if ident is None:
+            raise Problem("请先连接星环茶室")
+        rows = self.home_rows.get(room_id) or []
+        row = next((r for r in rows if r.get("todoId") == todo_id), None)
+        if row is None:
+            raise Problem("待办已变化，请刷新")
+        now_ms = int(self.now() * 1000)
+        if now_ms >= row.get("expiresAtMs", 0):
+            raise Problem("待办已变化，请刷新")
+        topic_id = row["topicId"]
+        base = {"roomId": room_id, "todoId": todo_id, "topicId": topic_id}
+        if not (g.tea.connected and g.tea.info):
+            return {**base, "stage": "login", "missing": ["login"]}
+        candidates = self._home_candidates(room_id, topic_id)
+        if key is not None:
+            candidates = [c for c in candidates if c["key"] == key]
+            if not candidates:
+                raise Problem("请选择可用的会话，或刷新待办")
+        codex_ready = True
+        if not candidates:
+            try:
+                g.engine.client.diagnose()
+            except Exception:  # noqa: BLE001 - any diagnose failure only prompts, never writes
+                codex_ready = False
+        availability = self._identity_availability(ident)
+        plan = resume_plan(
+            True, codex_ready, candidates, True, availability, now_ms, row["expiresAtMs"]
+        )
+        stage = plan["stage"]
+        base.update(availability=availability)
+        if stage == "codex":
+            return {**base, "stage": "codex", "missing": ["codex"], "message": plan["reason"]}
+        if stage == "blocked":
+            return {**base, "stage": "blocked", "missing": [], "message": plan["reason"]}
+        if stage == "session":
+            mine = [
+                b
+                for b in self.bindings.values()
+                if b.get("roomId") == room_id
+                and b.get("collab")
+                and b.get("identity") == ident
+                and not b.get("pending")
+                and not b.get("stop")
+                and not b.get("halted")
+            ]
+            prep = "bind" if not mine else "topic"
+            return {**base, "stage": "session", "prep": prep, "missing": ["session"], "candidates": []}
+        if stage == "choose":
+            return {
+                **base,
+                "stage": "choose",
+                "missing": [],
+                "candidates": [
+                    {k: c[k] for k in ("key", "agentId", "alias", "tid", "title")}
+                    for c in plan["candidates"]
+                ],
+            }
+        if stage != "review" or plan["selected"] is None:
+            return {**base, "stage": "login", "missing": ["login"]}
+        cand = plan["selected"]
+        b = self.bindings.get(cand["key"])
+        if b is None:
+            raise Problem("待办已变化，请刷新")
+        # Navigation only: select the unique candidate and open the local review area once.
+        self.selected = cand["key"]
+        self.todo_sel[room_id] = todo_id
+        try:
+            rec = self.inbox.room(ident, room_id)
+        except Problem:
+            rec = None
+        if not (rec and rec.get("enabled")):
+            room = next((r for r in self.rooms if r["roomId"] == room_id), {})
+            with self.store.group_write():
+                self.inbox.put_room_unlocked(
+                    ident,
+                    room_id,
+                    enabled=True,
+                    available=True,
+                    state=room.get("state") if room.get("state") in ("active", "paused") else "unknown",
+                    label=room.get("label") or b.get("label", ""),
+                    expiresAtMs=room.get("expiresAtMs") or b.get("expiresAtMs", 0),
+                    revision=max(
+                        (rec or {}).get("revision") or 0,
+                        room.get("revision") or b.get("revision") or 0,
+                    ),
+                )
+            self.inbox_due[room_id] = 0
+            self.receipt_due[room_id] = 0
+            self.decide_due[room_id] = 0
+            self._queue_inbox(room_id)
+        opened = self.home_open
+        if not (
+            opened
+            and opened.get("roomId") == room_id
+            and opened.get("todoId") == todo_id
+            and opened.get("topicId") == topic_id
+        ):
+            stamp = self.now()
+            with self.store.group_write():
+                self.homebook.set_open_unlocked(ident, room_id, todo_id, topic_id, at=stamp)
+            self.home_open = {
+                "roomId": room_id,
+                "todoId": todo_id,
+                "topicId": topic_id,
+                "at": stamp,
+            }
+        self.home_restore = None
+        self.home_restore_done = True
+        ai_allowed = bool(plan["ai_allowed"]) and not self._gated(b) and not self.home_offline
+        return {
+            **base,
+            "stage": "review",
+            "missing": [],
+            "candidate": {k: cand[k] for k in ("key", "agentId", "alias", "tid", "title")},
+            "ai_allowed": ai_allowed,
+        }
+
     # -- presentation ---------------------------------------------------------
 
     def _summary(self, key, b):
@@ -6630,6 +7567,7 @@ class AgentsClient:
                 "switching": False,
                 "busy": True,
                 "collabRooms": self._collab_room_ids(),
+                "home": self._home_view(),
                 "message": "本机已停止，等待核实身份后通知服务器"
                 if b.get("stop")
                 else "尚未核实身份，仅可在本机解绑",
@@ -6666,6 +7604,7 @@ class AgentsClient:
             "jid": job.get("jobId"),
             "busy": self.busy(),
             "collabRooms": self._collab_room_ids(),
+            "home": self._home_view(),
         }
         out.update(self._topic_view(b))
         return deepcopy(out)

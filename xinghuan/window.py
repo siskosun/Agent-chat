@@ -67,6 +67,9 @@ GUIDE = """星环茶室 · 默认方式
 暂停与恢复
 最小化窗口后仍会运行。暂停会阻止后续投递，不能撤回已入队任务。断线后会自动重连；4 分钟未确认则暂停。继续时只回读待确认消息，避免重复入队。如果原会话插入了其他内容，请结束本轮并重新绑定。正常退出会暂停运行中的讨论。遇到进程异常退出，重新启动后在有效期内核对进度。
 
+收到群内邀请后回到原题
+打开星环对话后，首页「我的待办」显示本人有效的群内邀请，只显示房间/话题短码、状态与期限，不显示正文。点「继续处理」只补齐缺失项：未连接先连接星环茶室，Codex 未就绪先打开 Codex 桌面端并登录，未选会话则选择一个空闲会话或新建并确认绑定。只有一个匹配会话时直接回到原题核对页；有多个候选时由本人手动选择。回到核对页不会自动回答或发布，须本人核对后手动确认；重启应用只会回到核对页。设备离线或重连待核对时，所有话题的 AI 入口停用，仍可人工回复、暂缓或稍后处理。切换员工账号、邀请被撤回/拒收/过期或房间结束后，对应待办自动从首页清理。本机不会自动被唤起，也不会响应任何链接或协议唤起，请手动打开星环对话处理。不启用首页待办时「飞书群讨论」中的原手动待办入口仍可用，原登录与旧房不变。
+
 记录与清理
 本地记录按当前 Windows 用户保护。右上角可导出明文，或在结束后删除本机记录。Codex 中的原对话和对端记录不会被删除。共享目录会留下 XHD- 开头的密文子目录，双方确认结束后可由目录负责人清理。中转端会清理过期数据。"""
 
@@ -96,7 +99,7 @@ def theme(app):
 
 
 class Main(QMainWindow):
-    def __init__(self, service, tray=True):
+    def __init__(self, service, tray=True, home=False):
         super().__init__()
         self.service = service
         self.states = {}
@@ -214,6 +217,9 @@ class Main(QMainWindow):
             self.tray.show()
         service.start()
         self.compose.load_saved()
+        if home:
+            # Real desktop entry: the home list is read-only and only polls while logged in.
+            service.ask("group_home_watch", on=True)
         self.diagnose()
 
     def tea_update(self, info):
@@ -278,6 +284,7 @@ class Main(QMainWindow):
             self.status.setEnabled(True)
             self.status.setText("●  Codex 需检查" if error else "●  Codex CLI 就绪")
             self.status.setToolTip(error or (version + " · 队列与列表可用，点此重新检测"))
+            self.tea.update_codex(not error)
             if error:
                 self.compose.error(error)
             elif self.stack.currentWidget() == self.compose:
@@ -504,7 +511,7 @@ def run():
     if not guard.tryLock(1):
         explain(None, "星环对话", "已有一个星环对话在运行，请从任务栏或系统托盘打开。")
         return 1
-    window = Main(Service(home))
+    window = Main(Service(home), home=True)
     window.show()
     code = app.exec()
     window.service.close()
