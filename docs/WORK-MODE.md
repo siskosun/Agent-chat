@@ -273,3 +273,237 @@ turn 规则与 `common.answer` 同语义（不修改 `answer`/`group_turn`）：
 不改任何既有产品文件/测试/工具，无迁移、无数据、无协议与依赖变更，下游尚未接线，回退无
 残留。现场层面若后续 T06 已接线，先停新派发与自动执行、核对在途与回执、再关闭新能力并
 保留记录（见 `docs/COLLAB-RELEASE.md`）。
+
+---
+
+## 10. T06 桌面接单与成果确认（#9）
+
+本节描述三期 T06（Issue #9）的离线合同：设备侧如何经星环茶室（Halo T04 设备任务调度协议）
+接收房间任务、在本人明确同意后领取、维持租约、选择成果并提交待验收，以及网络不明、暂停、
+撤权、过期、失联与重启时的保守语义。文档与测试只用虚构 UUID、文本与样例；不记录真实会话、
+身份、设备标识、凭据或本机路径。T02（第 1–9 节）的结论与契约不变，本节只追加。
+
+### 10.1 模块边界
+
+- `xinghuan/work_client.py`（新增，不导入 Qt）：纯逻辑解析、`WorkBook` 密封记录、`WorkClient`
+  单飞状态机。不导入 `os`、`subprocess`、`socket`、`urllib`、`pathlib`、`codex`；网络只经注入
+  的 `tea`（`Tea.call` → `/duet/rpc` 严格信封）；持久化只经 `Vault.group_state/group_drop`
+  （DPAPI 密封）。没有任何执行、队列、审批应答或 shell 拼接 API；不读工作目录、不扫描文件。
+- `xinghuan/work_page.py`（新增）：离屏可用 `WorkPanel(QWidget)`，默认隐藏，显式开关后显示。
+  只通过 `service.ask("work_*", ...)` 发命令，不自行发网络请求、不写 Vault、不调 Codex。
+- `xinghuan/service.py`：实例化 `WorkClient`、新增 `work_changed` 信号、`dispatch` 转发 `work_*`、
+  循环中 `tick()` 并把 `active()` 并入唤醒计算；`tea_revoke`/`group_unbind` 调 `device_lost()`。
+- `xinghuan/group_client.py`：仅 `reserved(store, tid, client)` 开头增加 `work_thread` 检查，
+  使被工作尝试占用的线程在群绑定、话题绑定、本地配对、线程列表与 Picker 中被排除。
+- 复用 `xinghuan/work_review.py`（T02）：`capabilities`、`prepareReview`、`decide`、`revoke`、
+  `selectOutcome` 原样使用；不改其语义、不向其中添加网络/存储/Halo 代码。
+
+### 10.2 设备侧 6 个 op 与严格信封
+
+设备只使用 T04 定义的 6 个 op：`task_offers`、`task_todo`（只读），以及
+`task_claim`、`task_heartbeat`、`task_submit`、`task_release`（变更）。所有请求统一经
+`Tea.call` 发送，请求体是严格信封：`{op, roomId, agentsV2:true, collabV1:true, ...}`，
+`agentsV2`/`collabV1` 为字面量 `true`；变更 op 另带 `requestId`（每次新生成，匹配
+`^[A-Za-z0-9_-]{1,128}$`）与 `expectedVersion`（≥1 的整数且 ≤2147483647，取最近严格解析的
+`task.version`）。未知键、缺键、类型不符一律在本地拒绝，不发请求。
+
+| op | 请求体（除公共信封键） | 成功响应（严格解析） |
+|---|---|---|
+| `task_offers` | 无 | `{roomId, offers:[RoomTaskView]}`，按 T01 白名单；事件不带 `artifactId/artifactVersion`，任务顶层不含 `submittedArtifactId/approvedArtifactId/dependencies` |
+| `task_todo` | 无 | `{roomId, todos:[{task, claimable, reason?}]}`，仅 `accepted` 状态任务 |
+| `task_claim` | `taskId, requestId, expectedVersion` | `{code, taskId, attemptId, attemptNo, leaseUntil, inputs, task}`；`attemptNo≥1`、`inputs` 为去重 UUID 列表（≤8） |
+| `task_heartbeat` | `taskId, attemptId, requestId, expectedVersion` | `{code, taskId, attemptId, leaseUntil, stopRequested, task}` |
+| `task_submit` | `taskId, attemptId, requestId, expectedVersion, kind, ref, summary, verify, limits[, commitSha]` | `{code, taskId, attemptId, artifactId, artifactVersion, task}`；`artifactVersion≥1` |
+| `task_release` | `taskId, attemptId, requestId, expectedVersion, reason` | `{code, taskId, attemptId, task}`；`reason` ∈ `stopped`/`cancelled` |
+
+请求体只含协议允许字段：绝不携带本机路径、工作目录内容、线程 ID、会话历史、日志或未选成果。
+`kind` 三选一：`text`（`ref` 为已校验摘要或本人填写的纯文本）、`link`（`ref` 为显式 HTTPS
+链接）、`repo`（`ref` 为仓库 HTTPS 链接且 `commitSha` 为 40/64 位小写十六进制完整 SHA）。
+T02 允许的 7–39 位短 `commit:` **不扩展、不补全**；`file:` 相对路径与 `artifact:` 引用
+**不能**作为 `link`/`repo` 提交；本机路径、`file:`、`user:pass@`、凭证 query、非 HTTPS、
+单段主机、IP、`localhost:端口` 一律在本地预检拒绝。
+
+拒绝与错误映射（沿用 `tea.API.post` 的既有行为，不改 `tea.py`）：
+
+- 200：必须通过严格形状解析才生效；`code` 为 `ok` 或 `replayed`（幂等重放原结果）。
+- `Refused(code)`（HTTP 400/403/409/422 携带业务码）：`invalid`/`unavailable` 视为协议或房间
+  开关不匹配，置该房间写阻断并停发写操作；`stale_revision` 刷新只读并要求重新同意；
+  `lease_expired`/`attempt_mismatch`/`invalid_transition`/`closed`/`expired`/`denied`/`conflict`/
+  `artifact_invalid` 等显示对应中文原因，不改写不重试、不自动换 `kind`（`artifact_invalid`
+  原样展示服务端文本并保留/返回预览）。
+- `Gone`（HTTP 404）：传输层丢业务码（可能是 `task_not_found` 或 `unavailable`），统一视为
+  「未执行、任务不可用」，停止该任务新动作并只读刷新；不猜测成功。
+- `Disconnected`（HTTP 401）：设备授权失效，`device_lost()` 停心跳、禁新提交、保留加密记录并
+  提示重新连接后只读核对。
+- `Offline`/超时/断连/5xx/408/425/429，或 200 畸形：对变更 op 记为**网络不明**（见 10.5）。
+
+### 10.3 加密保存（`WorkBook`）与记录键
+
+沿用 `Vault.group_state/group_drop`（`group_turns` 表，明文只存 `sha256(pack([kind, key]))`
+索引，值经当前 Windows 用户 DPAPI 密封），只使用新 kind 前缀 `work_*`，无新表、无新列、
+无迁移，旧记录不读不写。全部写操作在 `Vault.group_write()` 单事务内完成：
+
+- `work_room` `[site, uid, deviceId, roomId]`：房间开关、写阻断标记与任务号索引；
+- `work_rooms` `[site, uid, deviceId]`：已开启房间索引；
+- `work_task` `[site, uid, deviceId, roomId, taskId]`：任务尝试记录（身份、任务材料最小快照、
+  `attemptId`/`attemptNo`/`leaseUntilMs`/`inputs`/授权范围展示引用、能力模式与原因摘要、
+  `phase`、`taskVersion`、专用线程 `tid`、同意时间、`hold`、`review`（T02 记录）、编译后的
+  事件历史 ≤64 条仅事件名/时间/码）；
+- `work_ledger` `[site, uid, deviceId, roomId, taskId, requestId]`：写前账本
+  `{op, requestId, payloadDigest, state: pending|done|unknown|refused, atMs}`，请求发出前先落盘
+  `pending`，成功 `done`、明确拒绝 `refused`、不明 `unknown`（`requestId` 与载荷摘要永不改写）；
+- `work_outcome` `[site, uid, deviceId, roomId, taskId]`：本人保存的待提交成果预览
+  （`kind/ref/commitSha?/summary/verify/limits` 与 T02 `selected` 原件），提交成功或拒绝后清空；
+- `work_offers` / `work_todo` `[site, uid, deviceId, roomId]`：最近一次严格解析的只读快照；
+- `work_thread` `[tid]`：线程占用标记，仅当活动或未核对的工作尝试存在时写入；由
+  `group_client.reserved()` 读取，使该线程同时被群/话题/本地/Picker 排除反过来也成立：
+  领取前用同一 `reserved()` 检查讨论占用，讨论中的线程不能同时接执行任务。
+
+测试以可逆 XOR `codec` 注入 `Vault` 验证落盘密文非明文（记录文本中的 uid、房间、任务、
+摘要与 kind 名均不出现在密文列），并验证删除记录后读取为 `None`。
+
+### 10.4 `WorkClient` 状态机、命令与单向同意
+
+`WorkClient(engine, group=None, tea=None, clock=time.time, submit=background, stopped=...)`
+采用与 `GroupClient` 同构的单飞 `pending` Future + `tick()` 驱动：同一时刻只允许一个 work
+RPC 在途；`busy` 时面板禁用全部动作，命令侧也拒绝。`active()` 供 Service 循环按短间隔唤醒；
+`tick()` 只在到期时推进只读刷新（≥15s，仅在可见且开启 watch 时）、`task_todo` 同读、
+30s 心跳（`HEARTBEAT_SECONDS=30`）、本地租约过期判定（`LEASE_SECONDS=120`，`now_ms >=
+leaseUntilMs` 即过期，边界相等过期）与网络不明恢复后的只读核对。`close()` 停止心跳并取消
+未发；`device_lost()` 停心跳、禁新提交并撤销预览（不发任何新请求）；`fault()` 使面板
+fail-closed 暂停。
+
+命令入口 `command(op, **args)` 覆盖：`enable`（本机显式开启/关闭房间，默认关闭时零请求；
+关闭前检查该房间记录，存在活动阶段（`CLOSE_BLOCKING_PHASES`：`claiming/claimed/running_local/
+stop_requested/submitting/needs_check_unknown`）或仍 `threadHeld=True`（尚未只读核对释放专用线程）
+的记录时拒绝并提示先「回报已停止」（`task_release`）或完成只读核对，避免静默停心跳与孤立
+`work_thread` 占用；已核对并释放线程的终态记录（`submitted`/`stopped`/`lease_expired`/`failed`/
+`blocked`/`revoked` 等）允许关闭）、
+`select_room`、`open_task`、`watch`（只读轮询开关）、`refresh`（只读）、`consent`（勾选同意，
+清空或重新同意）、`claim`（`task_claim`）、`confirm_inputs`（确认精确输入版本）、
+`start_local`/`finish_local`（仅本机手工步骤标记，零 RPC、零执行）、`prepare`（T02
+`prepareReview` + `capabilities` → `manual_only`/`verified_sandbox`，`dispatch="none"`、
+`invoked=0`）、`decide`（T02 `approve`/`reject`/`cancel`）、`select_outcome`（从专用线程
+最近完成 turn 提取白名单结果）、`save`（校验并保存成果预览，零 RPC）、`reject_preview`（清空
+预览，零 `task_submit`）、`submit`（二次确认后 `task_submit`）、`release`（`task_release`）、
+`reconcile`（显式「核对原提交」，同 `requestId` 同载荷重放）、`continue`（重启/核对后由本人
+点「继续」恢复心跳）、`abandon`（终态后清理本机记录）。`view()` 返回面板所需最小只读视图：
+`enabled/connected/lost/broken/busy/watch/protocolBlocked/device/groupRooms/rooms/room/heldRooms/tasks/
+selected/detail/outcome/extracted/actions/message/notice/riskLines`；其中 `heldRooms` 为当前仍存在
+活动阶段（`CLOSE_BLOCKING_PHASES`）或仍 `threadHeld=True` 记录、因而不能直接关闭本机任务的已开启
+房间号列表（已核对释放线程的 `lease_expired`/`failed` 等终态记录不计入）。
+
+单向同意与失效：每个任务独立同意（`consent`），以严格解析的任务签名（`version/title/
+objective/acceptance/ownerUid/reviewerUid/dependsOn/state/topicId/sourceSeq/proposerUid/
+publicationRef/agentId`）绑定；任何刷新导致签名变化即清空同意回到待确认。`proposed` 状态任务
+只展示并提示「需在网页本人接单（accept）后进入设备待办」，设备不发送 `task_claim`；
+`task_offers` 中 `accepted` 且 `task_todo` 的 `claimable` 为真（或无 todo 条目）才可同意领取。
+
+### 10.5 心跳、租约、暂停与「已请求停止 ≠ 已停止」
+
+- 心跳仅在 `phase∈{claimed, running_local, stop_requested}`、`attemptId` 存在、未过期、未
+  `hold`、未失联/网络不明且未 `stopped` 时按 30s 排程；首次在领取成功或上次成功响应后 30s。
+- 关闭本机房间任务不是心跳排程的开关：`enable on=False`（以及面板「关闭本房任务」）先检查该房间
+  是否存在活动阶段（`claiming/claimed/running_local/stop_requested/submitting/needs_check_unknown`）
+  或 `threadHeld=True`（尚未只读核对释放专用线程）的记录，存在则**拒绝关闭**并提示先「回报已停止」
+  （`task_release`）或完成只读核对（面板同步拒绝并在状态栏显示原因，不发 `enable` 关闭）。
+  终态记录在 `threadHeld=False` 后不再阻止关闭：`submitted`、`stopped`、`blocked`、`revoked`
+  （含经只读核对释放线程后的 `lease_expired`——本地到期后核对到 `blocked(lease_expired)`——
+  以及 `failed`——心跳被拒或任务离开进行列表后核对释放线程）；此时允许关闭展示与只读轮询，
+  密封记录仍保留。未核对的 `lease_expired`/`failed`（`threadHeld=True`）仍被拒。因此已开始的
+  尝试不会因关闭本机任务而静默失去 30s 心跳，也不会留下孤立 `work_thread` 占用，过期/失效
+  核对释放线程后也不会永久无法关闭。
+- 心跳 200 且 `stopRequested:false`：更新 `leaseUntilMs` 与 `taskVersion`（滑动 120s）。
+  `stopRequested:true`：**不延长租约**（保留原 `leaseUntilMs`），进入 `phase="stop_requested"`，
+  禁用新提交，显示「已请求停止（未回报）：租约不再延长，任务仍为运行中，可回报已停止
+  （`task_release`）或等待到期」；解除暂停后该提示仍保留，需网页 `resume` 后由新尝试恢复。
+- 只有 `task_release` 200 成功后才显示「已停止（已回报）」并进入 `stopped`，随后只读核对显示
+  `blocked(stopped)`（`blockedReason=stopped`）时清理活动状态与线程占位。暂停期间允许
+  `task_release`（`reason` 为 `stopped`；若任务已被网页取消，本人确认后可选 `cancelled`）。
+  服务端从不自动宣告已停止，客户端也不把 `stopRequested:true` 当作已停止。
+- 心跳/提交被 `lease_expired` 或本地到期：置 `lease_expired`，停心跳、禁提交，提示「租约已
+  过期，任务将由服务端转阻塞，请刷新核对后由发起人在网页处理」，不自动重新领取。
+- 暂停/过期/撤权/失联一律不自动改派、不重试、不补发；已可能运行过的本机外部操作只提示本人
+  核对（不杀进程、不重放、不再次运行）。
+
+### 10.6 网络不明与「核对原提交」
+
+对变更 op（`claim/heartbeat/submit/release`）遇 `Offline`/超时/畸形 200：先把账本置
+`unknown`，任务置 `phase="needs_check_unknown"`；立即停止该任务心跳，禁止新的
+`task_claim/task_heartbeat/task_submit`，不得用新 `requestId` 重发，不重新运行本机任务或再次
+触发外部操作。恢复（`tea.sync`/下一次只读）后**只做只读核对**（`task_offers` + `task_todo`）：
+
+- 任务回到 `accepted` 且无我方 `attemptId` → 证明原 `claim` 未生效，可由本人重新同意后发新请求；
+- 仍 `running` 且 `attemptId` 与记录一致 → 原领取可能生效，但租约截止未知时**不自动启动本机
+  执行、不自动心跳**，只允许显式核对或等待过期；`needs_check_unknown` 收到 `running` 视图时
+  置 `hold=True`（提示含「核对原提交」）；
+- `submitted` 且 attempt 相符 → 视为提交可能已生效，只展示「已提交第 N 版，请到网页核对」，
+  不再重发；
+- `blocked(stopped/lease_expired/device_disconnected/revoked/permission_changed/artifact_changed)`
+  或新 `attemptId` → 旧尝试结束/失效，清理活动状态与线程占位并显示原因；
+- 无法判定 → 保持 `needs_check_unknown`，不猜测。
+
+显式 `reconcile`（仅本人点击）：对账本 `unknown` 的请求，以**完全相同**的 op + `requestId` +
+载荷重放一次（利用 T04 幂等账本：同摘要返回 200 `replayed`，异摘要 409 `conflict`），用于
+取回原始 `leaseUntil`/响应；`conflict` 不改账本、提示人工在网页核对；重放成功只恢复权威结果
+与阶段，**不自动恢复本机执行、不重新运行任务、不自动提交**，且置 `hold=True`，任何下一步
+（继续心跳、开始本机手工、提交、回报停止）都需本人再次明确点击（新请求新 `requestId`）。
+
+### 10.7 提交前修改/拒绝与二次确认
+
+`select_outcome` 只在 T02 `review.state=="approved"` 且 `revoked==False` 时可用；turn 规则与
+T02 一致（非 `completed`、含工具/命令/审批 item、多条 `userMessage`、未知 artifact 均拒绝），
+提取结果恒为 `{"summary", "artifacts"}`。`save` 是纯本地校验（零 RPC）：`kind` 三选一、
+`ref` 按类型校验（`text` 禁控制字符且不得带 `commitSha`；`link` 仅显式 HTTPS 且无凭证/
+本机路径；`repo` 需显式仓库 HTTPS 且完整 40/64 位 SHA）、`summary` 必须与 T02 已校验摘要一致、
+`verify`/`limits` 必填且过 `safe_text` 同类凭据/路径预检。`text` 类型默认使用已校验摘要；
+改写摘要、短 commit、本地路径链接一律拒绝。修改会清除旧确认并要求重新保存；`reject_preview`
+清空预览且零 `task_submit`；`submit` 需 `confirm=True` 且 `hold=False`、未过期、`attemptId`
+匹配、`approved` 且预览存在；提交成功后记录清空预览与占位、停止心跳；`artifact_invalid`
+保留/返回预览并原样展示服务端消息，以新 `requestId` 重新提交（`stale_revision` 刷新后需
+重新同意；`attempt_mismatch`/`lease_expired` 作废旧尝试）。
+
+### 10.8 重启恢复
+
+启动只从 `WorkBook` 读取密封记录，清空所有内存计时器/在途 Future/一次性同意；不自动发送任何
+`task_claim`/`task_heartbeat`/`task_submit`/`task_release`，先做只读 `task_offers` +
+`task_todo` 核对：仍 `running` 且 `attemptId` 一致且在租约内 → `hold=True`，提示「上次尝试
+仍在租约内，需本人点击继续心跳（不重新执行任务）」；已过期/被阻塞/新 attempt/已提交或退回 →
+显示对应结果并清理占位；重启时 `submitting` 或 `claiming` 待定账本转 `needs_check_unknown`
+（显式 `reconcile` 取回）；`continue` 只恢复心跳排程与本人手动步骤入口（要求 `hold`、未过期
+且不 busy），任何情况下都不重新执行本机任务、不自动重发提交、不重复领取。
+
+### 10.9 面板（`WorkPanel`）与离屏回归
+
+面板嵌入 `GroupPage` 的汇报区下方，默认隐藏，勾选「开启本机任务」并选择房间后才显示任务列表
+并开始只读请求。展示房间短码与已知标签、提出人/受派人/验收人原值、目标、验收条件、来源
+（`topicId`/`sourceSeq` 与不透明 `publicationRef`，不解析）、`dependsOn` 任务号（精确输入
+版本以领取返回为准）、受众/可见范围、能力模式（`manual_only`/`verified_sandbox` 与原因摘要）、
+租约剩余与心跳时间、暂停两态（「已请求停止（未回报）」/「已停止（已回报）」）、事件摘要、
+风险与不可信声明；界面提供同意勾选 +「领取并开始」、输入版本确认、T02 预览/批准/拒绝、本机
+手工步骤标记、结果提取、成果编辑器（类型/`ref`/`commitSha`/`summary`/`verify`/`limits` 与
+即将发出的协议字段预览）、保存预览、拒绝预览、确认提交（二次确认）、核对原提交、回报已停止、
+放弃、「继续心跳」。按钮只在 `view()["actions"]` 允许且非 `busy` 时可点，命令统一经
+`service.ask("work_*", ...)`，刷新靠 `service.work_changed`。「关闭本房任务」在该房间仍有活动
+尝试或占用专用线程（`view()["heldRooms"]` 含该房间）时拒绝并显示原因，提示先回报已停止或完成
+核对。离屏回归
+（`tools/check_group_ui.py::verify_work`）以真实 `Service` + 注入 `FakeTaskAPI` 验证接收、
+拒绝、待验收、退回、过时提交、暂停与断网不明，并断言 565×760 / 480×760 不溢出，总 PASS
+行数由 28 增至 31。
+
+### 10.10 与计划的出入、未覆盖与回退
+
+- 出入：本单按默认口径不改 `xinghuan/tea.py`，HTTP 404 丢业务码时统一按 `Gone`「未执行、任务
+  不可用」刷新处理（不区分 `task_not_found`/`unavailable`），已在 10.2 披露；`inputs` 精确输入
+  版本只在 `task_claim` 响应中返回，领取前只展示 `dependsOn` 任务号；`check_group_ui.py` 的
+  PASS 行数由 28 变为 31（既有 28 行逐字不变）。
+- 未覆盖：真实 Halo T04 回环与跨仓设备 e2e（`halo-acceptance` 验收源不含 T04，本单不改
+  `tools/group_sandbox.mts`）、真实 Codex CLI 受限执行与真机 `verified_sandbox`（无证据时仅
+  `manual_only`，合成证据只验证判定分支）、真实飞书/生产网络、真实服务端 2s sweeper 与时钟
+  偏差、真实允许域名配置（`WB_ROOM_ARTIFACT_DOMAINS` 以服务端为准）。
+- 回退：停止新领取/提交并确认或等待（≤120s）所有活动租约、核对已运行外部操作；移除
+  `xinghuan/work_client.py`、`xinghuan/work_page.py`、`tests/test_work_client.py`、
+  `tests/fixtures/work-dispatch.json`，还原 `service.py`/`group_page.py`/`group_client.py`
+  （含 `reserved()` 的 `work_thread` 检查）/`tools/check_group_ui.py` 接线与本文件、`docs/
+  VERIFICATION.md` 新增节；无数据库迁移、无 Halo 改动、无依赖变更，遗留 `work_*` 密封记录
+  无害（代码不回读）。

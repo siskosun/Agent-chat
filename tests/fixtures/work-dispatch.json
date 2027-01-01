@@ -1,0 +1,1935 @@
+{
+  "version": 1,
+  "source": "逐值抄录 Halo main 82adbf72 的 docs/room-tasks.md 与 tests/fixtures/room-dispatch.json v1；任务/视图为本机合成虚构样例",
+  "ids": {
+    "roomId": "22222222-2222-4222-8222-222222222222",
+    "taskId": "33333333-3333-4333-8333-333333333333",
+    "taskId2": "33333333-3333-4333-8333-333333333334",
+    "attemptId": "44444444-4444-4444-8444-444444444444",
+    "topicId": "55555555-5555-4555-8555-555555555555",
+    "artifactId": "66666666-6666-4666-8666-666666666666",
+    "depTaskId": "77777777-7777-4777-8777-777777777777",
+    "depArtifactId": "88888888-8888-4888-8888-888888888888",
+    "agentId": "99999999-9999-4999-8999-999999999999",
+    "ownerUid": "u-owner",
+    "proposerUid": "u-proposer",
+    "reviewerUid": "u-reviewer"
+  },
+  "lease": {
+    "seconds": 120,
+    "heartbeatSeconds": 30,
+    "concurrency": 3,
+    "deadlines": [
+      {
+        "nowMs": 1700000000000,
+        "expect": 1700000120000
+      },
+      {
+        "nowMs": 0,
+        "expect": 120000
+      }
+    ],
+    "expired": [
+      {
+        "leaseUntilMs": 1700000120000,
+        "nowMs": 1700000119999,
+        "expect": false
+      },
+      {
+        "leaseUntilMs": 1700000120000,
+        "nowMs": 1700000120000,
+        "expect": true
+      },
+      {
+        "leaseUntilMs": 1700000120000,
+        "nowMs": 1700000120001,
+        "expect": true
+      }
+    ],
+    "stopRequested": [
+      {
+        "note": "active lease, active room, no stop",
+        "lease": {
+          "state": "active",
+          "stopRequestedAtMs": null
+        },
+        "roomActive": true,
+        "reopenRequired": false,
+        "expect": false
+      },
+      {
+        "note": "stop_requested_at already recorded",
+        "lease": {
+          "state": "active",
+          "stopRequestedAtMs": 1700000010000
+        },
+        "roomActive": true,
+        "reopenRequired": false,
+        "expect": true
+      },
+      {
+        "note": "room paused",
+        "lease": {
+          "state": "active",
+          "stopRequestedAtMs": null
+        },
+        "roomActive": false,
+        "reopenRequired": false,
+        "expect": true
+      },
+      {
+        "note": "reopen required",
+        "lease": {
+          "state": "active",
+          "stopRequestedAtMs": null
+        },
+        "roomActive": true,
+        "reopenRequired": true,
+        "expect": true
+      },
+      {
+        "note": "ended lease is never stop_requested",
+        "lease": {
+          "state": "submitted",
+          "stopRequestedAtMs": 1700000010000
+        },
+        "roomActive": false,
+        "reopenRequired": true,
+        "expect": false
+      }
+    ],
+    "phases": [
+      {
+        "lease": {
+          "state": "active",
+          "leaseUntilMs": 2000,
+          "stopRequestedAtMs": null,
+          "endedAtMs": null
+        },
+        "nowMs": 1000,
+        "roomActive": true,
+        "expect": "active"
+      },
+      {
+        "lease": {
+          "state": "active",
+          "leaseUntilMs": 2000,
+          "stopRequestedAtMs": null,
+          "endedAtMs": null
+        },
+        "nowMs": 2000,
+        "roomActive": true,
+        "expect": "expired"
+      },
+      {
+        "lease": {
+          "state": "active",
+          "leaseUntilMs": 2000,
+          "stopRequestedAtMs": 1500,
+          "endedAtMs": null
+        },
+        "nowMs": 1000,
+        "roomActive": true,
+        "expect": "stop_requested"
+      },
+      {
+        "lease": {
+          "state": "active",
+          "leaseUntilMs": 2000,
+          "stopRequestedAtMs": null,
+          "endedAtMs": null
+        },
+        "nowMs": 1000,
+        "roomActive": false,
+        "expect": "stop_requested"
+      },
+      {
+        "lease": {
+          "state": "stopped",
+          "leaseUntilMs": 2000,
+          "stopRequestedAtMs": 1500,
+          "endedAtMs": 1600
+        },
+        "nowMs": 1000,
+        "roomActive": true,
+        "expect": "ended"
+      },
+      {
+        "lease": {
+          "state": "active",
+          "leaseUntilMs": 2000,
+          "stopRequestedAtMs": null,
+          "endedAtMs": 1600
+        },
+        "nowMs": 1000,
+        "roomActive": true,
+        "expect": "ended"
+      }
+    ],
+    "dispatchKeys": [
+      {
+        "task": {
+          "agentId": "99999999-9999-4999-8999-999999999999",
+          "ownerUid": "dev"
+        },
+        "expect": "agent:99999999-9999-4999-8999-999999999999"
+      },
+      {
+        "task": {
+          "agentId": null,
+          "ownerUid": "dev"
+        },
+        "expect": "user:dev"
+      },
+      {
+        "task": {
+          "ownerUid": "qa"
+        },
+        "expect": "user:qa"
+      }
+    ]
+  },
+  "codes": {
+    "ok": 200,
+    "replayed": 200,
+    "invalid": 400,
+    "denied": 403,
+    "task_not_found": 404,
+    "stale_revision": 409,
+    "invalid_transition": 409,
+    "attempt_mismatch": 409,
+    "lease_expired": 409,
+    "lease_held": 409,
+    "agent_busy": 409,
+    "limit_reached": 409,
+    "device_mismatch": 409,
+    "expired": 409,
+    "closed": 409,
+    "dependency_unmet": 409,
+    "dependency_blocked": 409,
+    "reconfirm_required": 409,
+    "artifact_invalid": 409,
+    "conflict": 409
+  },
+  "blockedReasons": [
+    "dependency",
+    "revoked",
+    "artifact_changed",
+    "permission_changed",
+    "lease_expired",
+    "device_disconnected",
+    "stopped"
+  ],
+  "leaseStates": [
+    "active",
+    "submitted",
+    "stopped",
+    "cancelled",
+    "expired",
+    "disconnected",
+    "blocked"
+  ],
+  "stopReasons": [
+    "room_paused",
+    "task_cancelled",
+    "blocked"
+  ],
+  "leasePhases": [
+    "active",
+    "stop_requested",
+    "expired",
+    "ended"
+  ],
+  "states": [
+    "proposed",
+    "accepted",
+    "running",
+    "submitted",
+    "accepted_done",
+    "declined",
+    "blocked",
+    "cancelled"
+  ],
+  "actions": [
+    "create",
+    "accept",
+    "decline",
+    "start",
+    "submit",
+    "approve",
+    "return",
+    "cancel",
+    "block",
+    "revise",
+    "resume"
+  ],
+  "offersForbiddenKeys": [
+    "submittedArtifactId",
+    "approvedArtifactId",
+    "dependencies",
+    "artifactId",
+    "artifactVersion",
+    "leaseUntil",
+    "inputs",
+    "stopRequested",
+    "claimable",
+    "reason",
+    "lease",
+    "leaseState",
+    "leaseUntilMs",
+    "heartbeatAt"
+  ],
+  "offersTaskKeys": [
+    "taskId",
+    "roomId",
+    "topicId",
+    "sourceSeq",
+    "title",
+    "objective",
+    "acceptance",
+    "proposerUid",
+    "ownerUid",
+    "reviewerUid",
+    "agentId",
+    "publicationRef",
+    "dependsOn",
+    "version",
+    "state",
+    "attemptNo",
+    "createdAtMs",
+    "updatedAtMs",
+    "events"
+  ],
+  "examples": {
+    "offers": {
+      "request": {
+        "op": "task_offers",
+        "roomId": "22222222-2222-4222-8222-222222222222",
+        "agentsV2": true,
+        "collabV1": true
+      },
+      "responseKeys": [
+        "roomId",
+        "offers"
+      ]
+    },
+    "todo": {
+      "request": {
+        "op": "task_todo",
+        "roomId": "22222222-2222-4222-8222-222222222222",
+        "agentsV2": true,
+        "collabV1": true
+      },
+      "responseKeys": [
+        "roomId",
+        "todos"
+      ],
+      "itemKeys": [
+        "task",
+        "claimable"
+      ],
+      "itemOptionalKeys": [
+        "reason"
+      ],
+      "reasonCodes": [
+        "expired",
+        "closed",
+        "denied",
+        "lease_held",
+        "agent_busy",
+        "limit_reached",
+        "reconfirm_required",
+        "dependency_blocked"
+      ]
+    },
+    "claim": {
+      "request": {
+        "op": "task_claim",
+        "roomId": "22222222-2222-4222-8222-222222222222",
+        "agentsV2": true,
+        "collabV1": true,
+        "taskId": "33333333-3333-4333-8333-333333333333",
+        "requestId": "claim-1",
+        "expectedVersion": 2
+      },
+      "responseKeys": [
+        "code",
+        "taskId",
+        "attemptId",
+        "attemptNo",
+        "leaseUntil",
+        "inputs",
+        "task"
+      ],
+      "requestKeys": [
+        "op",
+        "roomId",
+        "agentsV2",
+        "collabV1",
+        "taskId",
+        "requestId",
+        "expectedVersion"
+      ]
+    },
+    "heartbeat": {
+      "request": {
+        "op": "task_heartbeat",
+        "roomId": "22222222-2222-4222-8222-222222222222",
+        "agentsV2": true,
+        "collabV1": true,
+        "taskId": "33333333-3333-4333-8333-333333333333",
+        "attemptId": "44444444-4444-4444-8444-444444444444",
+        "requestId": "heartbeat-1",
+        "expectedVersion": 3
+      },
+      "responseKeys": [
+        "code",
+        "taskId",
+        "attemptId",
+        "leaseUntil",
+        "stopRequested",
+        "task"
+      ],
+      "requestKeys": [
+        "op",
+        "roomId",
+        "agentsV2",
+        "collabV1",
+        "taskId",
+        "attemptId",
+        "requestId",
+        "expectedVersion"
+      ]
+    },
+    "submit": {
+      "request": {
+        "op": "task_submit",
+        "roomId": "22222222-2222-4222-8222-222222222222",
+        "agentsV2": true,
+        "collabV1": true,
+        "taskId": "33333333-3333-4333-8333-333333333333",
+        "attemptId": "44444444-4444-4444-8444-444444444444",
+        "requestId": "submit-1",
+        "expectedVersion": 3,
+        "kind": "text",
+        "ref": "差异清单：预算表第 3 行与第 7 行合计不一致。",
+        "summary": "已完成核对并列出差异。",
+        "verify": "复核两遍合计公式与分项之和。",
+        "limits": "仅核对预算表文本，不含附件凭证。"
+      },
+      "responseKeys": [
+        "code",
+        "taskId",
+        "attemptId",
+        "artifactId",
+        "artifactVersion",
+        "task"
+      ],
+      "requestKeys": [
+        "op",
+        "roomId",
+        "agentsV2",
+        "collabV1",
+        "taskId",
+        "attemptId",
+        "requestId",
+        "expectedVersion",
+        "kind",
+        "ref",
+        "commitSha",
+        "summary",
+        "verify",
+        "limits"
+      ],
+      "requiredKeys": {
+        "text": [
+          "op",
+          "roomId",
+          "agentsV2",
+          "collabV1",
+          "taskId",
+          "attemptId",
+          "requestId",
+          "expectedVersion",
+          "kind",
+          "ref",
+          "summary",
+          "verify",
+          "limits"
+        ]
+      }
+    },
+    "release": {
+      "request": {
+        "op": "task_release",
+        "roomId": "22222222-2222-4222-8222-222222222222",
+        "agentsV2": true,
+        "collabV1": true,
+        "taskId": "33333333-3333-4333-8333-333333333333",
+        "attemptId": "44444444-4444-4444-8444-444444444444",
+        "requestId": "release-1",
+        "expectedVersion": 3,
+        "reason": "stopped"
+      },
+      "responseKeys": [
+        "code",
+        "taskId",
+        "attemptId",
+        "task"
+      ],
+      "requestKeys": [
+        "op",
+        "roomId",
+        "agentsV2",
+        "collabV1",
+        "taskId",
+        "attemptId",
+        "requestId",
+        "expectedVersion",
+        "reason"
+      ]
+    }
+  },
+  "schemas": {
+    "claim": {
+      "valid": [
+        {
+          "op": "task_claim",
+          "roomId": "22222222-2222-4222-8222-222222222222",
+          "agentsV2": true,
+          "collabV1": true,
+          "taskId": "33333333-3333-4333-8333-333333333333",
+          "requestId": "claim-1",
+          "expectedVersion": 2
+        },
+        {
+          "op": "task_claim",
+          "roomId": "22222222-2222-4222-8222-222222222222",
+          "agentsV2": true,
+          "collabV1": true,
+          "taskId": "33333333-3333-4333-8333-333333333333",
+          "requestId": "A_b-9",
+          "expectedVersion": 2147483647
+        }
+      ],
+      "invalid": [
+        {
+          "note": "expectedVersion 为 0",
+          "field": "expectedVersion",
+          "value": 0
+        },
+        {
+          "note": "expectedVersion 非整数",
+          "field": "expectedVersion",
+          "value": 1.5
+        },
+        {
+          "note": "expectedVersion 超上限",
+          "field": "expectedVersion",
+          "value": 2147483648
+        },
+        {
+          "note": "expectedVersion 是布尔",
+          "field": "expectedVersion",
+          "value": true
+        },
+        {
+          "note": "requestId 含空格",
+          "field": "requestId",
+          "value": "bad id"
+        },
+        {
+          "note": "requestId 为空",
+          "field": "requestId",
+          "value": ""
+        },
+        {
+          "note": "requestId 超长",
+          "field": "requestId",
+          "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "note": "requestId 含非法字符",
+          "field": "requestId",
+          "value": "claim/1"
+        },
+        {
+          "note": "taskId 非 UUID",
+          "field": "taskId",
+          "value": "not-a-uuid"
+        },
+        {
+          "note": "缺 agentsV2",
+          "field": "agentsV2",
+          "value": null
+        },
+        {
+          "note": "collabV1 非字面量 true",
+          "field": "collabV1",
+          "value": "true"
+        },
+        {
+          "note": "未知键",
+          "field": "extra",
+          "value": "x"
+        }
+      ]
+    },
+    "read": {
+      "valid": [
+        {
+          "op": "task_offers",
+          "roomId": "22222222-2222-4222-8222-222222222222",
+          "agentsV2": true,
+          "collabV1": true
+        },
+        {
+          "op": "task_todo",
+          "roomId": "22222222-2222-4222-8222-222222222222",
+          "agentsV2": true,
+          "collabV1": true
+        }
+      ],
+      "invalid": [
+        {
+          "note": "只读携带 taskId",
+          "field": "taskId",
+          "value": "33333333-3333-4333-8333-333333333333"
+        },
+        {
+          "note": "只读携带 requestId",
+          "field": "requestId",
+          "value": "r-1"
+        },
+        {
+          "note": "缺 collabV1",
+          "field": "collabV1",
+          "value": null
+        },
+        {
+          "note": "roomId 非 UUID",
+          "field": "roomId",
+          "value": "room-1"
+        }
+      ]
+    },
+    "heartbeat": {
+      "invalid": [
+        {
+          "note": "attemptId 非 UUID",
+          "field": "attemptId",
+          "value": "attempt-1"
+        },
+        {
+          "note": "含 reason",
+          "field": "reason",
+          "value": "stopped"
+        },
+        {
+          "note": "含 stopRequested",
+          "field": "stopRequested",
+          "value": true
+        }
+      ]
+    },
+    "submit": {
+      "valid": [
+        {
+          "kind": "text",
+          "ref": "差异清单：预算表第 3 行与第 7 行合计不一致。",
+          "summary": "已完成核对并列出差异。",
+          "verify": "复核两遍合计公式与分项之和。",
+          "limits": "仅核对预算表文本，不含附件凭证。"
+        },
+        {
+          "kind": "link",
+          "ref": "https://docs.example.test/report/2027",
+          "summary": "已完成核对并列出差异。",
+          "verify": "复核两遍合计公式与分项之和。",
+          "limits": "仅核对预算表文本，不含附件凭证。"
+        },
+        {
+          "kind": "repo",
+          "ref": "https://git.example.test/team/budget-check",
+          "commitSha": "0123456789abcdef0123456789abcdef01234567",
+          "summary": "已完成核对并列出差异。",
+          "verify": "复核两遍合计公式与分项之和。",
+          "limits": "仅核对预算表文本，不含附件凭证。"
+        },
+        {
+          "kind": "repo",
+          "ref": "https://git.example.test/team/budget-check",
+          "commitSha": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "summary": "已完成核对并列出差异。",
+          "verify": "复核两遍合计公式与分项之和。",
+          "limits": "仅核对预算表文本，不含附件凭证。"
+        }
+      ],
+      "invalid": [
+        {
+          "note": "短 commit 不扩展",
+          "kind": "repo",
+          "ref": "https://git.example.test/team/budget-check",
+          "commitSha": "0123abc",
+          "summary": "已完成核对并列出差异。",
+          "verify": "复核两遍合计公式与分项之和。",
+          "limits": "仅核对预算表文本，不含附件凭证。"
+        },
+        {
+          "note": "大写 commit",
+          "kind": "repo",
+          "ref": "https://git.example.test/team/budget-check",
+          "commitSha": "0123456789ABCDEF0123456789ABCDEF01234567",
+          "summary": "已完成核对并列出差异。",
+          "verify": "复核两遍合计公式与分项之和。",
+          "limits": "仅核对预算表文本，不含附件凭证。"
+        },
+        {
+          "note": "39 位 commit",
+          "kind": "repo",
+          "ref": "https://git.example.test/team/budget-check",
+          "commitSha": "0123456789abcdef0123456789abcdef0123456",
+          "summary": "已完成核对并列出差异。",
+          "verify": "复核两遍合计公式与分项之和。",
+          "limits": "仅核对预算表文本，不含附件凭证。"
+        },
+        {
+          "note": "repo 缺 commitSha",
+          "kind": "repo",
+          "ref": "https://git.example.test/team/budget-check",
+          "commitSha": "",
+          "summary": "已完成核对并列出差异。",
+          "verify": "复核两遍合计公式与分项之和。",
+          "limits": "仅核对预算表文本，不含附件凭证。"
+        },
+        {
+          "note": "text 携带 commitSha",
+          "kind": "text",
+          "ref": "差异清单",
+          "commitSha": "0123456789abcdef0123456789abcdef01234567",
+          "summary": "已完成核对并列出差异。",
+          "verify": "复核两遍合计公式与分项之和。",
+          "limits": "仅核对预算表文本，不含附件凭证。"
+        },
+        {
+          "note": "file: 本地路径",
+          "kind": "link",
+          "ref": "file:///C:/Users/demo/report.txt",
+          "summary": "已完成核对并列出差异。",
+          "verify": "复核两遍合计公式与分项之和。",
+          "limits": "仅核对预算表文本，不含附件凭证。"
+        },
+        {
+          "note": "Windows 路径",
+          "kind": "link",
+          "ref": "C:\\Users\\demo\\report.txt",
+          "summary": "已完成核对并列出差异。",
+          "verify": "复核两遍合计公式与分项之和。",
+          "limits": "仅核对预算表文本，不含附件凭证。"
+        },
+        {
+          "note": "非 https 链接",
+          "kind": "link",
+          "ref": "http://docs.example.test/report/2027",
+          "summary": "已完成核对并列出差异。",
+          "verify": "复核两遍合计公式与分项之和。",
+          "limits": "仅核对预算表文本，不含附件凭证。"
+        },
+        {
+          "note": "链接带凭据 userinfo",
+          "kind": "link",
+          "ref": "https://user:pass@docs.example.test/report",
+          "summary": "已完成核对并列出差异。",
+          "verify": "复核两遍合计公式与分项之和。",
+          "limits": "仅核对预算表文本，不含附件凭证。"
+        },
+        {
+          "note": "链接带端口",
+          "kind": "link",
+          "ref": "https://docs.example.test:8443/report",
+          "summary": "已完成核对并列出差异。",
+          "verify": "复核两遍合计公式与分项之和。",
+          "limits": "仅核对预算表文本，不含附件凭证。"
+        },
+        {
+          "note": "链接指向 IP",
+          "kind": "link",
+          "ref": "https://127.0.0.1/report",
+          "summary": "已完成核对并列出差异。",
+          "verify": "复核两遍合计公式与分项之和。",
+          "limits": "仅核对预算表文本，不含附件凭证。"
+        },
+        {
+          "note": "链接指向 localhost",
+          "kind": "link",
+          "ref": "https://localhost/report",
+          "summary": "已完成核对并列出差异。",
+          "verify": "复核两遍合计公式与分项之和。",
+          "limits": "仅核对预算表文本，不含附件凭证。"
+        },
+        {
+          "note": "链接带 token 参数",
+          "kind": "link",
+          "ref": "https://docs.example.test/report?token=abc123",
+          "summary": "已完成核对并列出差异。",
+          "verify": "复核两遍合计公式与分项之和。",
+          "limits": "仅核对预算表文本，不含附件凭证。"
+        },
+        {
+          "note": "链接为单段主机名",
+          "kind": "link",
+          "ref": "https://intranet/report",
+          "summary": "已完成核对并列出差异。",
+          "verify": "复核两遍合计公式与分项之和。",
+          "limits": "仅核对预算表文本，不含附件凭证。"
+        },
+        {
+          "note": "verify 为空",
+          "kind": "text",
+          "ref": "差异清单",
+          "summary": "已完成核对并列出差异。",
+          "verify": "   ",
+          "limits": "仅核对预算表文本，不含附件凭证。"
+        },
+        {
+          "note": "limits 为空",
+          "kind": "text",
+          "ref": "差异清单",
+          "summary": "已完成核对并列出差异。",
+          "verify": "复核两遍合计公式与分项之和。",
+          "limits": ""
+        },
+        {
+          "note": "摘要含本机路径",
+          "kind": "text",
+          "ref": "差异清单",
+          "summary": "详见 C:/Users/demo/report.txt",
+          "verify": "复核两遍合计公式与分项之和。",
+          "limits": "仅核对预算表文本，不含附件凭证。"
+        },
+        {
+          "note": "未知 kind",
+          "kind": "file",
+          "ref": "差异清单",
+          "summary": "已完成核对并列出差异。",
+          "verify": "复核两遍合计公式与分项之和。",
+          "limits": "仅核对预算表文本，不含附件凭证。"
+        }
+      ]
+    }
+  },
+  "views": {
+    "offer_accepted": {
+      "taskId": "33333333-3333-4333-8333-333333333333",
+      "roomId": "22222222-2222-4222-8222-222222222222",
+      "topicId": "55555555-5555-4555-8555-555555555555",
+      "sourceSeq": 12,
+      "title": "核对年度预算表",
+      "objective": "核对 2027 年度预算表的合计数并列出差异。",
+      "acceptance": "提交差异清单与核对方法说明。",
+      "proposerUid": "u-proposer",
+      "ownerUid": "u-owner",
+      "reviewerUid": "u-reviewer",
+      "agentId": "99999999-9999-4999-8999-999999999999",
+      "publicationRef": "pub-ref-example-01",
+      "dependsOn": [
+        "77777777-7777-4777-8777-777777777777"
+      ],
+      "version": 2,
+      "state": "accepted",
+      "attemptNo": 0,
+      "createdAtMs": 1700000000000,
+      "updatedAtMs": 1700000005000,
+      "events": [
+        {
+          "version": 1,
+          "action": "create",
+          "actorUid": "u-proposer",
+          "fromState": null,
+          "toState": "proposed",
+          "atMs": 1700000000000
+        },
+        {
+          "version": 2,
+          "action": "accept",
+          "actorUid": "u-owner",
+          "fromState": "proposed",
+          "toState": "accepted",
+          "atMs": 1700000005000
+        }
+      ]
+    },
+    "offer_proposed": {
+      "taskId": "33333333-3333-4333-8333-333333333333",
+      "roomId": "22222222-2222-4222-8222-222222222222",
+      "topicId": "55555555-5555-4555-8555-555555555555",
+      "sourceSeq": 12,
+      "title": "核对年度预算表",
+      "objective": "核对 2027 年度预算表的合计数并列出差异。",
+      "acceptance": "提交差异清单与核对方法说明。",
+      "proposerUid": "u-proposer",
+      "ownerUid": "u-owner",
+      "reviewerUid": "u-reviewer",
+      "agentId": "99999999-9999-4999-8999-999999999999",
+      "publicationRef": "pub-ref-example-01",
+      "dependsOn": [
+        "77777777-7777-4777-8777-777777777777"
+      ],
+      "version": 1,
+      "state": "proposed",
+      "attemptNo": 0,
+      "createdAtMs": 1700000000000,
+      "updatedAtMs": 1700000005000,
+      "events": [
+        {
+          "version": 1,
+          "action": "create",
+          "actorUid": "u-proposer",
+          "fromState": null,
+          "toState": "proposed",
+          "atMs": 1700000000000
+        }
+      ]
+    },
+    "full_accepted": {
+      "taskId": "33333333-3333-4333-8333-333333333333",
+      "roomId": "22222222-2222-4222-8222-222222222222",
+      "topicId": "55555555-5555-4555-8555-555555555555",
+      "sourceSeq": 12,
+      "title": "核对年度预算表",
+      "objective": "核对 2027 年度预算表的合计数并列出差异。",
+      "acceptance": "提交差异清单与核对方法说明。",
+      "proposerUid": "u-proposer",
+      "ownerUid": "u-owner",
+      "reviewerUid": "u-reviewer",
+      "agentId": "99999999-9999-4999-8999-999999999999",
+      "publicationRef": "pub-ref-example-01",
+      "dependsOn": [
+        "77777777-7777-4777-8777-777777777777"
+      ],
+      "version": 2,
+      "state": "accepted",
+      "attemptNo": 0,
+      "createdAtMs": 1700000000000,
+      "updatedAtMs": 1700000009000,
+      "dependencies": [
+        {
+          "taskId": "77777777-7777-4777-8777-777777777777",
+          "artifactId": "88888888-8888-4888-8888-888888888888",
+          "version": 1,
+          "state": "pinned"
+        }
+      ],
+      "events": [
+        {
+          "version": 1,
+          "action": "create",
+          "actorUid": "u-proposer",
+          "fromState": null,
+          "toState": "proposed",
+          "atMs": 1700000000000
+        },
+        {
+          "version": 2,
+          "action": "accept",
+          "actorUid": "u-owner",
+          "fromState": "proposed",
+          "toState": "accepted",
+          "atMs": 1700000005000
+        }
+      ]
+    },
+    "full_running": {
+      "taskId": "33333333-3333-4333-8333-333333333333",
+      "roomId": "22222222-2222-4222-8222-222222222222",
+      "topicId": "55555555-5555-4555-8555-555555555555",
+      "sourceSeq": 12,
+      "title": "核对年度预算表",
+      "objective": "核对 2027 年度预算表的合计数并列出差异。",
+      "acceptance": "提交差异清单与核对方法说明。",
+      "proposerUid": "u-proposer",
+      "ownerUid": "u-owner",
+      "reviewerUid": "u-reviewer",
+      "agentId": "99999999-9999-4999-8999-999999999999",
+      "publicationRef": "pub-ref-example-01",
+      "dependsOn": [
+        "77777777-7777-4777-8777-777777777777"
+      ],
+      "version": 3,
+      "state": "running",
+      "attemptNo": 1,
+      "createdAtMs": 1700000000000,
+      "updatedAtMs": 1700000009000,
+      "dependencies": [
+        {
+          "taskId": "77777777-7777-4777-8777-777777777777",
+          "artifactId": "88888888-8888-4888-8888-888888888888",
+          "version": 1,
+          "state": "pinned"
+        }
+      ],
+      "events": [
+        {
+          "version": 1,
+          "action": "create",
+          "actorUid": "u-proposer",
+          "fromState": null,
+          "toState": "proposed",
+          "atMs": 1700000000000
+        },
+        {
+          "version": 2,
+          "action": "accept",
+          "actorUid": "u-owner",
+          "fromState": "proposed",
+          "toState": "accepted",
+          "atMs": 1700000005000
+        },
+        {
+          "version": 3,
+          "action": "start",
+          "actorUid": "u-owner",
+          "fromState": "accepted",
+          "toState": "running",
+          "atMs": 1700000009000,
+          "attemptId": "44444444-4444-4444-8444-444444444444",
+          "attemptNo": 1
+        }
+      ],
+      "attemptId": "44444444-4444-4444-8444-444444444444",
+      "submittedArtifactId": null,
+      "approvedArtifactId": null
+    },
+    "full_submitted": {
+      "taskId": "33333333-3333-4333-8333-333333333333",
+      "roomId": "22222222-2222-4222-8222-222222222222",
+      "topicId": "55555555-5555-4555-8555-555555555555",
+      "sourceSeq": 12,
+      "title": "核对年度预算表",
+      "objective": "核对 2027 年度预算表的合计数并列出差异。",
+      "acceptance": "提交差异清单与核对方法说明。",
+      "proposerUid": "u-proposer",
+      "ownerUid": "u-owner",
+      "reviewerUid": "u-reviewer",
+      "agentId": "99999999-9999-4999-8999-999999999999",
+      "publicationRef": "pub-ref-example-01",
+      "dependsOn": [
+        "77777777-7777-4777-8777-777777777777"
+      ],
+      "version": 4,
+      "state": "submitted",
+      "attemptNo": 1,
+      "createdAtMs": 1700000000000,
+      "updatedAtMs": 1700000009000,
+      "dependencies": [
+        {
+          "taskId": "77777777-7777-4777-8777-777777777777",
+          "artifactId": "88888888-8888-4888-8888-888888888888",
+          "version": 1,
+          "state": "pinned"
+        }
+      ],
+      "events": [
+        {
+          "version": 1,
+          "action": "create",
+          "actorUid": "u-proposer",
+          "fromState": null,
+          "toState": "proposed",
+          "atMs": 1700000000000
+        },
+        {
+          "version": 2,
+          "action": "accept",
+          "actorUid": "u-owner",
+          "fromState": "proposed",
+          "toState": "accepted",
+          "atMs": 1700000005000
+        },
+        {
+          "version": 3,
+          "action": "start",
+          "actorUid": "u-owner",
+          "fromState": "accepted",
+          "toState": "running",
+          "atMs": 1700000009000,
+          "attemptId": "44444444-4444-4444-8444-444444444444",
+          "attemptNo": 1
+        },
+        {
+          "version": 4,
+          "action": "submit",
+          "actorUid": "u-owner",
+          "fromState": "running",
+          "toState": "submitted",
+          "atMs": 1700000060000,
+          "attemptId": "44444444-4444-4444-8444-444444444444",
+          "attemptNo": 1,
+          "artifactId": "66666666-6666-4666-8666-666666666666",
+          "artifactVersion": 1
+        }
+      ],
+      "attemptId": "44444444-4444-4444-8444-444444444444",
+      "submittedArtifactId": "66666666-6666-4666-8666-666666666666",
+      "approvedArtifactId": null
+    },
+    "full_blocked_stopped": {
+      "taskId": "33333333-3333-4333-8333-333333333333",
+      "roomId": "22222222-2222-4222-8222-222222222222",
+      "topicId": "55555555-5555-4555-8555-555555555555",
+      "sourceSeq": 12,
+      "title": "核对年度预算表",
+      "objective": "核对 2027 年度预算表的合计数并列出差异。",
+      "acceptance": "提交差异清单与核对方法说明。",
+      "proposerUid": "u-proposer",
+      "ownerUid": "u-owner",
+      "reviewerUid": "u-reviewer",
+      "agentId": "99999999-9999-4999-8999-999999999999",
+      "publicationRef": "pub-ref-example-01",
+      "dependsOn": [
+        "77777777-7777-4777-8777-777777777777"
+      ],
+      "version": 5,
+      "state": "blocked",
+      "attemptNo": 1,
+      "createdAtMs": 1700000000000,
+      "updatedAtMs": 1700000009000,
+      "dependencies": [
+        {
+          "taskId": "77777777-7777-4777-8777-777777777777",
+          "artifactId": "88888888-8888-4888-8888-888888888888",
+          "version": 1,
+          "state": "pinned"
+        }
+      ],
+      "events": [
+        {
+          "version": 2,
+          "action": "accept",
+          "actorUid": "u-owner",
+          "fromState": "proposed",
+          "toState": "accepted",
+          "atMs": 1700000005000
+        },
+        {
+          "version": 3,
+          "action": "start",
+          "actorUid": "u-owner",
+          "fromState": "accepted",
+          "toState": "running",
+          "atMs": 1700000009000,
+          "attemptId": "44444444-4444-4444-8444-444444444444",
+          "attemptNo": 1
+        },
+        {
+          "version": 5,
+          "action": "block",
+          "actorUid": "u-owner",
+          "fromState": "running",
+          "toState": "blocked",
+          "atMs": 1700000070000,
+          "attemptId": "44444444-4444-4444-8444-444444444444",
+          "attemptNo": 1,
+          "reason": "stopped"
+        }
+      ],
+      "attemptId": "44444444-4444-4444-8444-444444444444",
+      "blockedReason": "stopped",
+      "submittedArtifactId": null,
+      "approvedArtifactId": null
+    },
+    "full_blocked_expired": {
+      "taskId": "33333333-3333-4333-8333-333333333333",
+      "roomId": "22222222-2222-4222-8222-222222222222",
+      "topicId": "55555555-5555-4555-8555-555555555555",
+      "sourceSeq": 12,
+      "title": "核对年度预算表",
+      "objective": "核对 2027 年度预算表的合计数并列出差异。",
+      "acceptance": "提交差异清单与核对方法说明。",
+      "proposerUid": "u-proposer",
+      "ownerUid": "u-owner",
+      "reviewerUid": "u-reviewer",
+      "agentId": "99999999-9999-4999-8999-999999999999",
+      "publicationRef": "pub-ref-example-01",
+      "dependsOn": [
+        "77777777-7777-4777-8777-777777777777"
+      ],
+      "version": 5,
+      "state": "blocked",
+      "attemptNo": 1,
+      "createdAtMs": 1700000000000,
+      "updatedAtMs": 1700000009000,
+      "dependencies": [
+        {
+          "taskId": "77777777-7777-4777-8777-777777777777",
+          "artifactId": "88888888-8888-4888-8888-888888888888",
+          "version": 1,
+          "state": "pinned"
+        }
+      ],
+      "events": [
+        {
+          "version": 2,
+          "action": "accept",
+          "actorUid": "u-owner",
+          "fromState": "proposed",
+          "toState": "accepted",
+          "atMs": 1700000005000
+        },
+        {
+          "version": 3,
+          "action": "start",
+          "actorUid": "u-owner",
+          "fromState": "accepted",
+          "toState": "running",
+          "atMs": 1700000009000,
+          "attemptId": "44444444-4444-4444-8444-444444444444",
+          "attemptNo": 1
+        },
+        {
+          "version": 5,
+          "action": "block",
+          "actorUid": "u-owner",
+          "fromState": "running",
+          "toState": "blocked",
+          "atMs": 1700000150000,
+          "attemptId": "44444444-4444-4444-8444-444444444444",
+          "attemptNo": 1,
+          "reason": "lease_expired"
+        }
+      ],
+      "attemptId": "44444444-4444-4444-8444-444444444444",
+      "blockedReason": "lease_expired",
+      "submittedArtifactId": null,
+      "approvedArtifactId": null
+    },
+    "full_returned": {
+      "taskId": "33333333-3333-4333-8333-333333333333",
+      "roomId": "22222222-2222-4222-8222-222222222222",
+      "topicId": "55555555-5555-4555-8555-555555555555",
+      "sourceSeq": 12,
+      "title": "核对年度预算表",
+      "objective": "核对 2027 年度预算表的合计数并列出差异。",
+      "acceptance": "提交差异清单与核对方法说明。",
+      "proposerUid": "u-proposer",
+      "ownerUid": "u-owner",
+      "reviewerUid": "u-reviewer",
+      "agentId": "99999999-9999-4999-8999-999999999999",
+      "publicationRef": "pub-ref-example-01",
+      "dependsOn": [
+        "77777777-7777-4777-8777-777777777777"
+      ],
+      "version": 6,
+      "state": "accepted",
+      "attemptNo": 1,
+      "createdAtMs": 1700000000000,
+      "updatedAtMs": 1700000009000,
+      "dependencies": [
+        {
+          "taskId": "77777777-7777-4777-8777-777777777777",
+          "artifactId": "88888888-8888-4888-8888-888888888888",
+          "version": 1,
+          "state": "pinned"
+        }
+      ],
+      "events": [
+        {
+          "version": 2,
+          "action": "accept",
+          "actorUid": "u-owner",
+          "fromState": "proposed",
+          "toState": "accepted",
+          "atMs": 1700000005000
+        },
+        {
+          "version": 3,
+          "action": "start",
+          "actorUid": "u-owner",
+          "fromState": "accepted",
+          "toState": "running",
+          "atMs": 1700000009000,
+          "attemptId": "44444444-4444-4444-8444-444444444444",
+          "attemptNo": 1
+        },
+        {
+          "version": 4,
+          "action": "submit",
+          "actorUid": "u-owner",
+          "fromState": "running",
+          "toState": "submitted",
+          "atMs": 1700000060000,
+          "attemptId": "44444444-4444-4444-8444-444444444444",
+          "attemptNo": 1,
+          "artifactId": "66666666-6666-4666-8666-666666666666",
+          "artifactVersion": 1
+        },
+        {
+          "version": 6,
+          "action": "return",
+          "actorUid": "u-reviewer",
+          "fromState": "submitted",
+          "toState": "accepted",
+          "atMs": 1700000080000,
+          "attemptId": "44444444-4444-4444-8444-444444444444",
+          "attemptNo": 1,
+          "artifactId": "66666666-6666-4666-8666-666666666666",
+          "artifactVersion": 1,
+          "note": "请补充差异计算口径"
+        }
+      ],
+      "attemptId": "44444444-4444-4444-8444-444444444444",
+      "submittedArtifactId": "66666666-6666-4666-8666-666666666666",
+      "approvedArtifactId": null
+    },
+    "full_accepted_done": {
+      "taskId": "33333333-3333-4333-8333-333333333333",
+      "roomId": "22222222-2222-4222-8222-222222222222",
+      "topicId": "55555555-5555-4555-8555-555555555555",
+      "sourceSeq": 12,
+      "title": "核对年度预算表",
+      "objective": "核对 2027 年度预算表的合计数并列出差异。",
+      "acceptance": "提交差异清单与核对方法说明。",
+      "proposerUid": "u-proposer",
+      "ownerUid": "u-owner",
+      "reviewerUid": "u-reviewer",
+      "agentId": "99999999-9999-4999-8999-999999999999",
+      "publicationRef": "pub-ref-example-01",
+      "dependsOn": [
+        "77777777-7777-4777-8777-777777777777"
+      ],
+      "version": 6,
+      "state": "accepted_done",
+      "attemptNo": 1,
+      "createdAtMs": 1700000000000,
+      "updatedAtMs": 1700000009000,
+      "dependencies": [
+        {
+          "taskId": "77777777-7777-4777-8777-777777777777",
+          "artifactId": "88888888-8888-4888-8888-888888888888",
+          "version": 1,
+          "state": "pinned"
+        }
+      ],
+      "events": [
+        {
+          "version": 2,
+          "action": "accept",
+          "actorUid": "u-owner",
+          "fromState": "proposed",
+          "toState": "accepted",
+          "atMs": 1700000005000
+        },
+        {
+          "version": 3,
+          "action": "start",
+          "actorUid": "u-owner",
+          "fromState": "accepted",
+          "toState": "running",
+          "atMs": 1700000009000,
+          "attemptId": "44444444-4444-4444-8444-444444444444",
+          "attemptNo": 1
+        },
+        {
+          "version": 4,
+          "action": "submit",
+          "actorUid": "u-owner",
+          "fromState": "running",
+          "toState": "submitted",
+          "atMs": 1700000060000,
+          "attemptId": "44444444-4444-4444-8444-444444444444",
+          "attemptNo": 1,
+          "artifactId": "66666666-6666-4666-8666-666666666666",
+          "artifactVersion": 1
+        },
+        {
+          "version": 6,
+          "action": "approve",
+          "actorUid": "u-reviewer",
+          "fromState": "submitted",
+          "toState": "accepted_done",
+          "atMs": 1700000090000,
+          "attemptId": "44444444-4444-4444-8444-444444444444",
+          "attemptNo": 1,
+          "artifactId": "66666666-6666-4666-8666-666666666666",
+          "artifactVersion": 1
+        }
+      ],
+      "attemptId": "44444444-4444-4444-8444-444444444444",
+      "submittedArtifactId": "66666666-6666-4666-8666-666666666666",
+      "approvedArtifactId": "66666666-6666-4666-8666-666666666666"
+    }
+  },
+  "responses": {
+    "offers": {
+      "roomId": "22222222-2222-4222-8222-222222222222",
+      "offers": [
+        {
+          "taskId": "33333333-3333-4333-8333-333333333333",
+          "roomId": "22222222-2222-4222-8222-222222222222",
+          "topicId": "55555555-5555-4555-8555-555555555555",
+          "sourceSeq": 12,
+          "title": "核对年度预算表",
+          "objective": "核对 2027 年度预算表的合计数并列出差异。",
+          "acceptance": "提交差异清单与核对方法说明。",
+          "proposerUid": "u-proposer",
+          "ownerUid": "u-owner",
+          "reviewerUid": "u-reviewer",
+          "agentId": "99999999-9999-4999-8999-999999999999",
+          "publicationRef": "pub-ref-example-01",
+          "dependsOn": [
+            "77777777-7777-4777-8777-777777777777"
+          ],
+          "version": 2,
+          "state": "accepted",
+          "attemptNo": 0,
+          "createdAtMs": 1700000000000,
+          "updatedAtMs": 1700000005000,
+          "events": [
+            {
+              "version": 1,
+              "action": "create",
+              "actorUid": "u-proposer",
+              "fromState": null,
+              "toState": "proposed",
+              "atMs": 1700000000000
+            },
+            {
+              "version": 2,
+              "action": "accept",
+              "actorUid": "u-owner",
+              "fromState": "proposed",
+              "toState": "accepted",
+              "atMs": 1700000005000
+            }
+          ]
+        },
+        {
+          "taskId": "33333333-3333-4333-8333-333333333334",
+          "roomId": "22222222-2222-4222-8222-222222222222",
+          "topicId": "55555555-5555-4555-8555-555555555555",
+          "sourceSeq": 12,
+          "title": "核对年度预算表",
+          "objective": "核对 2027 年度预算表的合计数并列出差异。",
+          "acceptance": "提交差异清单与核对方法说明。",
+          "proposerUid": "u-proposer",
+          "ownerUid": "u-owner",
+          "reviewerUid": "u-reviewer",
+          "agentId": "99999999-9999-4999-8999-999999999999",
+          "publicationRef": "pub-ref-example-01",
+          "dependsOn": [
+            "77777777-7777-4777-8777-777777777777"
+          ],
+          "version": 1,
+          "state": "proposed",
+          "attemptNo": 0,
+          "createdAtMs": 1700000000000,
+          "updatedAtMs": 1700000005000,
+          "events": [
+            {
+              "version": 1,
+              "action": "create",
+              "actorUid": "u-proposer",
+              "fromState": null,
+              "toState": "proposed",
+              "atMs": 1700000000000
+            }
+          ]
+        }
+      ]
+    },
+    "todo": {
+      "roomId": "22222222-2222-4222-8222-222222222222",
+      "todos": [
+        {
+          "task": {
+            "taskId": "33333333-3333-4333-8333-333333333333",
+            "roomId": "22222222-2222-4222-8222-222222222222",
+            "topicId": "55555555-5555-4555-8555-555555555555",
+            "sourceSeq": 12,
+            "title": "核对年度预算表",
+            "objective": "核对 2027 年度预算表的合计数并列出差异。",
+            "acceptance": "提交差异清单与核对方法说明。",
+            "proposerUid": "u-proposer",
+            "ownerUid": "u-owner",
+            "reviewerUid": "u-reviewer",
+            "agentId": "99999999-9999-4999-8999-999999999999",
+            "publicationRef": "pub-ref-example-01",
+            "dependsOn": [
+              "77777777-7777-4777-8777-777777777777"
+            ],
+            "version": 2,
+            "state": "accepted",
+            "attemptNo": 0,
+            "createdAtMs": 1700000000000,
+            "updatedAtMs": 1700000009000,
+            "dependencies": [
+              {
+                "taskId": "77777777-7777-4777-8777-777777777777",
+                "artifactId": "88888888-8888-4888-8888-888888888888",
+                "version": 1,
+                "state": "pinned"
+              }
+            ],
+            "events": [
+              {
+                "version": 1,
+                "action": "create",
+                "actorUid": "u-proposer",
+                "fromState": null,
+                "toState": "proposed",
+                "atMs": 1700000000000
+              },
+              {
+                "version": 2,
+                "action": "accept",
+                "actorUid": "u-owner",
+                "fromState": "proposed",
+                "toState": "accepted",
+                "atMs": 1700000005000
+              }
+            ]
+          },
+          "claimable": true
+        },
+        {
+          "task": {
+            "taskId": "33333333-3333-4333-8333-333333333334",
+            "roomId": "22222222-2222-4222-8222-222222222222",
+            "topicId": "55555555-5555-4555-8555-555555555555",
+            "sourceSeq": 12,
+            "title": "核对年度预算表",
+            "objective": "核对 2027 年度预算表的合计数并列出差异。",
+            "acceptance": "提交差异清单与核对方法说明。",
+            "proposerUid": "u-proposer",
+            "ownerUid": "u-owner",
+            "reviewerUid": "u-reviewer",
+            "agentId": "99999999-9999-4999-8999-999999999999",
+            "publicationRef": "pub-ref-example-01",
+            "dependsOn": [
+              "77777777-7777-4777-8777-777777777777"
+            ],
+            "version": 2,
+            "state": "accepted",
+            "attemptNo": 0,
+            "createdAtMs": 1700000000000,
+            "updatedAtMs": 1700000009000,
+            "dependencies": [
+              {
+                "taskId": "77777777-7777-4777-8777-777777777777",
+                "artifactId": "88888888-8888-4888-8888-888888888888",
+                "version": 1,
+                "state": "pinned"
+              }
+            ],
+            "events": [
+              {
+                "version": 1,
+                "action": "create",
+                "actorUid": "u-proposer",
+                "fromState": null,
+                "toState": "proposed",
+                "atMs": 1700000000000
+              },
+              {
+                "version": 2,
+                "action": "accept",
+                "actorUid": "u-owner",
+                "fromState": "proposed",
+                "toState": "accepted",
+                "atMs": 1700000005000
+              }
+            ]
+          },
+          "claimable": false,
+          "reason": "agent_busy"
+        }
+      ]
+    },
+    "claim": {
+      "code": "ok",
+      "taskId": "33333333-3333-4333-8333-333333333333",
+      "attemptId": "44444444-4444-4444-8444-444444444444",
+      "attemptNo": 1,
+      "leaseUntil": 1700000120000,
+      "inputs": [
+        "88888888-8888-4888-8888-888888888888"
+      ],
+      "task": {
+        "taskId": "33333333-3333-4333-8333-333333333333",
+        "roomId": "22222222-2222-4222-8222-222222222222",
+        "topicId": "55555555-5555-4555-8555-555555555555",
+        "sourceSeq": 12,
+        "title": "核对年度预算表",
+        "objective": "核对 2027 年度预算表的合计数并列出差异。",
+        "acceptance": "提交差异清单与核对方法说明。",
+        "proposerUid": "u-proposer",
+        "ownerUid": "u-owner",
+        "reviewerUid": "u-reviewer",
+        "agentId": "99999999-9999-4999-8999-999999999999",
+        "publicationRef": "pub-ref-example-01",
+        "dependsOn": [
+          "77777777-7777-4777-8777-777777777777"
+        ],
+        "version": 3,
+        "state": "running",
+        "attemptNo": 1,
+        "createdAtMs": 1700000000000,
+        "updatedAtMs": 1700000009000,
+        "dependencies": [
+          {
+            "taskId": "77777777-7777-4777-8777-777777777777",
+            "artifactId": "88888888-8888-4888-8888-888888888888",
+            "version": 1,
+            "state": "pinned"
+          }
+        ],
+        "events": [
+          {
+            "version": 1,
+            "action": "create",
+            "actorUid": "u-proposer",
+            "fromState": null,
+            "toState": "proposed",
+            "atMs": 1700000000000
+          },
+          {
+            "version": 2,
+            "action": "accept",
+            "actorUid": "u-owner",
+            "fromState": "proposed",
+            "toState": "accepted",
+            "atMs": 1700000005000
+          },
+          {
+            "version": 3,
+            "action": "start",
+            "actorUid": "u-owner",
+            "fromState": "accepted",
+            "toState": "running",
+            "atMs": 1700000009000,
+            "attemptId": "44444444-4444-4444-8444-444444444444",
+            "attemptNo": 1
+          }
+        ],
+        "attemptId": "44444444-4444-4444-8444-444444444444",
+        "submittedArtifactId": null,
+        "approvedArtifactId": null
+      }
+    },
+    "heartbeat": {
+      "code": "ok",
+      "taskId": "33333333-3333-4333-8333-333333333333",
+      "attemptId": "44444444-4444-4444-8444-444444444444",
+      "leaseUntil": 1700000140000,
+      "stopRequested": false,
+      "task": {
+        "taskId": "33333333-3333-4333-8333-333333333333",
+        "roomId": "22222222-2222-4222-8222-222222222222",
+        "topicId": "55555555-5555-4555-8555-555555555555",
+        "sourceSeq": 12,
+        "title": "核对年度预算表",
+        "objective": "核对 2027 年度预算表的合计数并列出差异。",
+        "acceptance": "提交差异清单与核对方法说明。",
+        "proposerUid": "u-proposer",
+        "ownerUid": "u-owner",
+        "reviewerUid": "u-reviewer",
+        "agentId": "99999999-9999-4999-8999-999999999999",
+        "publicationRef": "pub-ref-example-01",
+        "dependsOn": [
+          "77777777-7777-4777-8777-777777777777"
+        ],
+        "version": 3,
+        "state": "running",
+        "attemptNo": 1,
+        "createdAtMs": 1700000000000,
+        "updatedAtMs": 1700000009000,
+        "dependencies": [
+          {
+            "taskId": "77777777-7777-4777-8777-777777777777",
+            "artifactId": "88888888-8888-4888-8888-888888888888",
+            "version": 1,
+            "state": "pinned"
+          }
+        ],
+        "events": [
+          {
+            "version": 1,
+            "action": "create",
+            "actorUid": "u-proposer",
+            "fromState": null,
+            "toState": "proposed",
+            "atMs": 1700000000000
+          },
+          {
+            "version": 2,
+            "action": "accept",
+            "actorUid": "u-owner",
+            "fromState": "proposed",
+            "toState": "accepted",
+            "atMs": 1700000005000
+          },
+          {
+            "version": 3,
+            "action": "start",
+            "actorUid": "u-owner",
+            "fromState": "accepted",
+            "toState": "running",
+            "atMs": 1700000009000,
+            "attemptId": "44444444-4444-4444-8444-444444444444",
+            "attemptNo": 1
+          }
+        ],
+        "attemptId": "44444444-4444-4444-8444-444444444444",
+        "submittedArtifactId": null,
+        "approvedArtifactId": null
+      }
+    },
+    "heartbeat_stop": {
+      "code": "ok",
+      "taskId": "33333333-3333-4333-8333-333333333333",
+      "attemptId": "44444444-4444-4444-8444-444444444444",
+      "leaseUntil": 1700000130000,
+      "stopRequested": true,
+      "task": {
+        "taskId": "33333333-3333-4333-8333-333333333333",
+        "roomId": "22222222-2222-4222-8222-222222222222",
+        "topicId": "55555555-5555-4555-8555-555555555555",
+        "sourceSeq": 12,
+        "title": "核对年度预算表",
+        "objective": "核对 2027 年度预算表的合计数并列出差异。",
+        "acceptance": "提交差异清单与核对方法说明。",
+        "proposerUid": "u-proposer",
+        "ownerUid": "u-owner",
+        "reviewerUid": "u-reviewer",
+        "agentId": "99999999-9999-4999-8999-999999999999",
+        "publicationRef": "pub-ref-example-01",
+        "dependsOn": [
+          "77777777-7777-4777-8777-777777777777"
+        ],
+        "version": 3,
+        "state": "running",
+        "attemptNo": 1,
+        "createdAtMs": 1700000000000,
+        "updatedAtMs": 1700000009000,
+        "dependencies": [
+          {
+            "taskId": "77777777-7777-4777-8777-777777777777",
+            "artifactId": "88888888-8888-4888-8888-888888888888",
+            "version": 1,
+            "state": "pinned"
+          }
+        ],
+        "events": [
+          {
+            "version": 1,
+            "action": "create",
+            "actorUid": "u-proposer",
+            "fromState": null,
+            "toState": "proposed",
+            "atMs": 1700000000000
+          },
+          {
+            "version": 2,
+            "action": "accept",
+            "actorUid": "u-owner",
+            "fromState": "proposed",
+            "toState": "accepted",
+            "atMs": 1700000005000
+          },
+          {
+            "version": 3,
+            "action": "start",
+            "actorUid": "u-owner",
+            "fromState": "accepted",
+            "toState": "running",
+            "atMs": 1700000009000,
+            "attemptId": "44444444-4444-4444-8444-444444444444",
+            "attemptNo": 1
+          }
+        ],
+        "attemptId": "44444444-4444-4444-8444-444444444444",
+        "submittedArtifactId": null,
+        "approvedArtifactId": null
+      }
+    },
+    "submit": {
+      "code": "ok",
+      "taskId": "33333333-3333-4333-8333-333333333333",
+      "attemptId": "44444444-4444-4444-8444-444444444444",
+      "artifactId": "66666666-6666-4666-8666-666666666666",
+      "artifactVersion": 1,
+      "task": {
+        "taskId": "33333333-3333-4333-8333-333333333333",
+        "roomId": "22222222-2222-4222-8222-222222222222",
+        "topicId": "55555555-5555-4555-8555-555555555555",
+        "sourceSeq": 12,
+        "title": "核对年度预算表",
+        "objective": "核对 2027 年度预算表的合计数并列出差异。",
+        "acceptance": "提交差异清单与核对方法说明。",
+        "proposerUid": "u-proposer",
+        "ownerUid": "u-owner",
+        "reviewerUid": "u-reviewer",
+        "agentId": "99999999-9999-4999-8999-999999999999",
+        "publicationRef": "pub-ref-example-01",
+        "dependsOn": [
+          "77777777-7777-4777-8777-777777777777"
+        ],
+        "version": 4,
+        "state": "submitted",
+        "attemptNo": 1,
+        "createdAtMs": 1700000000000,
+        "updatedAtMs": 1700000009000,
+        "dependencies": [
+          {
+            "taskId": "77777777-7777-4777-8777-777777777777",
+            "artifactId": "88888888-8888-4888-8888-888888888888",
+            "version": 1,
+            "state": "pinned"
+          }
+        ],
+        "events": [
+          {
+            "version": 1,
+            "action": "create",
+            "actorUid": "u-proposer",
+            "fromState": null,
+            "toState": "proposed",
+            "atMs": 1700000000000
+          },
+          {
+            "version": 2,
+            "action": "accept",
+            "actorUid": "u-owner",
+            "fromState": "proposed",
+            "toState": "accepted",
+            "atMs": 1700000005000
+          },
+          {
+            "version": 3,
+            "action": "start",
+            "actorUid": "u-owner",
+            "fromState": "accepted",
+            "toState": "running",
+            "atMs": 1700000009000,
+            "attemptId": "44444444-4444-4444-8444-444444444444",
+            "attemptNo": 1
+          },
+          {
+            "version": 4,
+            "action": "submit",
+            "actorUid": "u-owner",
+            "fromState": "running",
+            "toState": "submitted",
+            "atMs": 1700000060000,
+            "attemptId": "44444444-4444-4444-8444-444444444444",
+            "attemptNo": 1,
+            "artifactId": "66666666-6666-4666-8666-666666666666",
+            "artifactVersion": 1
+          }
+        ],
+        "attemptId": "44444444-4444-4444-8444-444444444444",
+        "submittedArtifactId": "66666666-6666-4666-8666-666666666666",
+        "approvedArtifactId": null
+      }
+    },
+    "release": {
+      "code": "ok",
+      "taskId": "33333333-3333-4333-8333-333333333333",
+      "attemptId": "44444444-4444-4444-8444-444444444444",
+      "task": {
+        "taskId": "33333333-3333-4333-8333-333333333333",
+        "roomId": "22222222-2222-4222-8222-222222222222",
+        "topicId": "55555555-5555-4555-8555-555555555555",
+        "sourceSeq": 12,
+        "title": "核对年度预算表",
+        "objective": "核对 2027 年度预算表的合计数并列出差异。",
+        "acceptance": "提交差异清单与核对方法说明。",
+        "proposerUid": "u-proposer",
+        "ownerUid": "u-owner",
+        "reviewerUid": "u-reviewer",
+        "agentId": "99999999-9999-4999-8999-999999999999",
+        "publicationRef": "pub-ref-example-01",
+        "dependsOn": [
+          "77777777-7777-4777-8777-777777777777"
+        ],
+        "version": 5,
+        "state": "blocked",
+        "attemptNo": 1,
+        "createdAtMs": 1700000000000,
+        "updatedAtMs": 1700000009000,
+        "dependencies": [
+          {
+            "taskId": "77777777-7777-4777-8777-777777777777",
+            "artifactId": "88888888-8888-4888-8888-888888888888",
+            "version": 1,
+            "state": "pinned"
+          }
+        ],
+        "events": [
+          {
+            "version": 2,
+            "action": "accept",
+            "actorUid": "u-owner",
+            "fromState": "proposed",
+            "toState": "accepted",
+            "atMs": 1700000005000
+          },
+          {
+            "version": 3,
+            "action": "start",
+            "actorUid": "u-owner",
+            "fromState": "accepted",
+            "toState": "running",
+            "atMs": 1700000009000,
+            "attemptId": "44444444-4444-4444-8444-444444444444",
+            "attemptNo": 1
+          },
+          {
+            "version": 5,
+            "action": "block",
+            "actorUid": "u-owner",
+            "fromState": "running",
+            "toState": "blocked",
+            "atMs": 1700000070000,
+            "attemptId": "44444444-4444-4444-8444-444444444444",
+            "attemptNo": 1,
+            "reason": "stopped"
+          }
+        ],
+        "attemptId": "44444444-4444-4444-8444-444444444444",
+        "blockedReason": "stopped",
+        "submittedArtifactId": null,
+        "approvedArtifactId": null
+      }
+    },
+    "error": {
+      "error": "lease_expired",
+      "message": "租约已过期",
+      "requestId": "heartbeat-1"
+    }
+  },
+  "docsTokens": [
+    "T06 桌面接单与成果确认",
+    "task_offers",
+    "task_todo",
+    "task_claim",
+    "task_heartbeat",
+    "task_submit",
+    "task_release",
+    "work_task",
+    "work_ledger",
+    "work_outcome",
+    "work_thread",
+    "work_room",
+    "manual_only",
+    "verified_sandbox",
+    "capabilities",
+    "prepareReview",
+    "selectOutcome",
+    "needs_check_unknown",
+    "已请求停止",
+    "已停止",
+    "requestId",
+    "reserved"
+  ]
+}
