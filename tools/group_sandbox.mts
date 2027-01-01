@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { resolve, join } from "node:path";
 import { createInterface } from "node:readline";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Socket } from "node:net";
 
 // Wait for the parent to contain this process before any Halo imports or cluster startup.
@@ -178,6 +178,95 @@ try {
   await bridge.tick();
   assert(dispatcher);
 
+  // C05 (#35): read-only report probe, only requested by check_group_reports.py.
+  // It never writes, never changes a reply that did not ask for it, and never
+  // returns private drafts or model input: only rows of the public report
+  // tables already written by Halo's own services.
+  const sha256 = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
+  const reportProbe = async (focus: any) => {
+    const q = async (sql: string, params: any[] = []) =>
+      (await db.pool.query(sql, params)).rows;
+    const reports = await q(`
+      SELECT id::text AS "reportId", room::text AS "roomId", topic_id::text AS "topicId",
+             owner_uid AS "ownerUid", agent_id::text AS "agentId", audience, mode, trigger,
+             policy_version AS "policyVersion", state, consent,
+             floor(extract(epoch FROM expires)*1000)::float8 AS "expiresAtMs"
+        FROM room_report ORDER BY created_at, id`);
+    const changes = await q(`
+      SELECT report::text AS "reportId", count(*)::int AS "count",
+             max(version)::int AS "maxVersion"
+        FROM room_report_change GROUP BY report ORDER BY report`);
+    const pending = await q(`
+      SELECT report::text AS "reportId", kind, state, base_version AS "baseVersion"
+        FROM room_report_pending ORDER BY created_at, id`);
+    const outboxRows = await q(`
+      SELECT id::text AS "id", report::text AS "reportId", room::text AS "roomId",
+             audience, kind, phase, terminal_basis AS "terminalBasis",
+             artifact_version AS "artifactVersion", policy_version AS "policyVersion",
+             source_event_id AS "sourceEventId", state, attempts,
+             needs_check AS "needsCheck", merged_into::text AS "mergedInto",
+             manual_approval AS "manualApproval", channel, text,
+             floor(extract(epoch FROM occurred_at)*1000)::float8 AS "occurredAtMs",
+             floor(extract(epoch FROM delivered_at)*1000)::float8 AS "deliveredAtMs"
+        FROM room_report_outbox ORDER BY created_at, id`);
+    const outbox = outboxRows.map((row: any) => {
+      const { text, ...rest } = row;
+      return {
+        ...rest,
+        text,
+        textLen: [...String(text)].length,
+        textSha256: sha256(String(text)),
+      };
+    });
+    const publicRows = await q(`
+      SELECT report::text AS "reportId", room::text AS "roomId", audience, phase,
+             terminal_basis AS "terminalBasis", round,
+             artifact_version AS "artifactVersion", policy_version AS "policyVersion",
+             source_event_id AS "sourceEventId",
+             floor(extract(epoch FROM occurred_at)*1000)::float8 AS "occurredAtMs",
+             floor(extract(epoch FROM delivered_at)*1000)::float8 AS "deliveredAtMs"
+        FROM room_report_public ORDER BY report, audience`);
+    const rooms = await q(`
+      SELECT id::text AS "roomId", owner, state, revision, chat_id AS "chatId"
+        FROM room ORDER BY revision, id`);
+    const topics = await q(`
+      SELECT id::text AS "topicId", room::text AS "roomId", state,
+             floor(extract(epoch FROM created_at)*1000)::float8 AS "createdAtMs"
+        FROM room_topic ORDER BY created_at NULLS LAST, id`);
+    const roomId = focus && typeof focus.roomId === "string" ? focus.roomId : null;
+    const reportId = focus && typeof focus.reportId === "string" ? focus.reportId : null;
+    const keep = (row: any) =>
+      (!roomId || row.roomId === roomId) && (!reportId || row.reportId === reportId);
+    const probe: Record<string, any> = {
+      rooms,
+      topics,
+      reports: reports.filter(keep),
+      changes: changes.filter((row: any) => !reportId || row.reportId === reportId),
+      pending: pending.filter((row: any) => !reportId || row.reportId === reportId),
+      outbox: outbox.filter(keep),
+      public: publicRows.filter(keep),
+    };
+    return probe;
+  };
+  const focusProbe = async (roomId: string) => {
+    const { rows } = await db.pool.query(
+      `SELECT
+         (SELECT row_to_json(r) FROM (SELECT state, revision, reopen_required, chat_id
+            FROM room WHERE id=$1) r) "room",
+         (SELECT count(*)::int FROM room_job WHERE room=$1 AND state IN ('pending','claimed')) "roomJobs",
+         (SELECT count(*)::int FROM room_event WHERE room=$1 AND kind='answer') "roomAnswers",
+         (SELECT count(*)::int FROM room_invitation WHERE room=$1) "roomInvitations",
+         (SELECT count(*)::int FROM room_outbox WHERE room=$1) "roomOutbox",
+         (SELECT count(*)::int FROM room_outbox WHERE room=$1 AND state NOT IN ('delivered','cancelled')) "roomOutboxOpen",
+         (SELECT count(*)::int FROM room_request WHERE room=$1) "roomRequests",
+         (SELECT count(*)::int FROM room_entry_outbox o
+            JOIN room_entry e ON e.tenant=o.tenant AND e.chat_id=o.chat_id
+             AND e.message_id=o.inbound_message_id
+           WHERE e.room_id=$1 AND o.state='pending') "roomEntryPending"`,
+      [roomId],
+    );
+    return rows[0];
+  };
   reply({ origin });
   for await (const line of input) {
     if (JSON.parse(line).hang)
@@ -193,6 +282,8 @@ try {
       parent,
       botRemoved: removed,
       denyDirect: deny,
+      reports: wantReports,
+      focus: focusOpts,
     } = JSON.parse(line);
     if (members) ids = members;
     if (lost) lose = true;
@@ -252,6 +343,10 @@ try {
                 (SELECT count(*)::int FROM room_entry_outbox o WHERE o.state='pending') pending,
                 (SELECT count(*)::int FROM room_entry_outbox o WHERE o.needs_check) needs_check
                 FROM room_entry e ORDER BY e.created_at DESC,e.message_id DESC LIMIT 1) r) entry`);
+    const extra: Record<string, any> = {};
+    if (wantReports === true) extra.report = await reportProbe(focusOpts ?? {});
+    if (focusOpts && typeof focusOpts.roomId === "string")
+      extra.focus = await focusProbe(focusOpts.roomId);
     reply({
       ...snapshot,
       screen: [...screen.values()],
@@ -259,6 +354,7 @@ try {
       direct: [...direct],
       directTo: [...directTo],
       directDenied,
+      ...extra,
     });
   }
 } finally {

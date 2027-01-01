@@ -191,3 +191,23 @@ python -m pytest
 - 中断的是自建测试中转和本地连接器进程。没有断开整机网络、重启 Codex 或测试跨夜休眠。进程意外退出后需要重新启动工具，没有在 Windows 注册看门狗。
 - 24 小时是单次授权的截止时间，50 轮是可设上限。没有进行 24 小时的真实模型负载测试。服务离线或模型额度不足会延迟或暂停。
 - 打包程序未经企业代码签名。MSI 只做管理解包与文件核对，未在用户系统执行安装、升级或卸载。正式分发前应由企业验证签名、网络及权限策略。
+
+## v0.6 汇报端到端回归（C05）离线验收
+
+2027-01-01。范围声明：本节只证明**本机离线、隔离 PostgreSQL、假飞书适配器、假 Codex、合成设备与合成数据**上的汇报端到端回归可重复通过；不构成试点放行，不等于真实飞书能力，也不是员工试用结果。真实员工试用与真实飞书能力均未测（待现场/另行授权），逐项见 `docs/COLLAB-ACCEPTANCE.md` 的 B、C 两段。零产品代码改动、零 `tests/**` 改动、零 Halo 修改。
+
+- 版本：Agent-chat `main` 基线 `48b8dedcf0da00686a9ad2507bb61465298e6069` + 本单（Issue #35）改动（`tools/group_sandbox.mts` 追加只读报告 probe、新增 `tools/check_group_reports.py`、新增 `docs/COLLAB-ACCEPTANCE.md`、本文件末尾追加本节）；Halo 验收源 `D:/Documents/halo-worktrees/halo-acceptance` 只读 detached @ `aa5bfd2`（含 C04 #162）。
+- 前置：Windows 11 + Git Bash；`py -3.12`；`export TEAHOUSE_SOURCE=D:/Documents/halo-worktrees/halo-acceptance`；`TEMP`/`TMP`/`TMPDIR` 指向 `C:/Users/wanba/AppData/Local/Temp`；pytest 用 `--basetemp=C:/Users/wanba/AppData/Local/Temp/pytest-35`；沙箱/PG 脚本必须串行、一次只跑一个。
+- 命令与预期（从 Agent-chat 根目录）：
+  - `py -3.12 tools/check_group_reports.py`（无参数、要求 `__debug__` 且拒绝 `-O`）：退出 0，串行重复第二遍仍退出 0；每例打印例号/模式/终态/插入操作/预期与实际可见集合/模型调用次数/回执次数/恢复位置/结果；每组打印沙箱回收（端口拒绝连接、临时目录已删除、Node 退出码 0、`{"closed":true}`）；末尾打印总例数与汇总，并对 `docs/COLLAB-ACCEPTANCE.md` 做一致性检查（三章节、门槛原文、≥5 对员工行、未测纪律、无证据不得出现用时数字或达标字样）。
+  - 回归：`py -3.12 tools/check_collaboration.py`（8 组×2 遍，退出 0）、`py -3.12 tools/check_group.py`（一期 29 条群消息/7 条确认回答/剩余任务 0；agentsV2 13 条，退出 0）、`py -3.12 tools/check_group_ui.py`（28 行 PASS，退出 0）、`py -3.12 -m pytest tests -q --basetemp=C:/Users/wanba/AppData/Local/Temp/pytest-35`（509 passed，退出 0）、`py -3.12 main.py --check`（基线与改动后均为退出 15，本机 codex-cli 原因）。
+  - 本单未修改仓库文件来演示失败路径；非零退出语义由脚本内负控制自测覆盖（任何一条断言失败即非零退出，见下）。
+- 矩阵与场景（全量 44 例，分 8 个独立沙箱组）：S1 四模式（先审 review / 仅最终 final / 持续 live / 关闭 off）× 三终态（result / failed / not_reproduced）共 12 例，每格含暂停、断线（`Inspect.offline`）、恢复（按原 `sourceEventId` 核对未入库后原样重放、不换号）与同 Vault 重启恢复；S2 里程碑 `mode=milestone, trigger=on_milestone` 6 例（首次进展命中、同阶段不命中、阶段变化命中但走 `web` 通道仅网页公开、重复阻塞不重复、终态命中、另一报告互不影响）；S3A 替换与打断入口 5 例（飞书整句替换、网页「发群前先让我审核」、`interrupt`、引用/材料/回执回声、严禁发群）；S3B 跨话题找回待审结论 2 例；S3C 离线与重连待核对 2 例；S3D 复测失败/重开/停止 3 例；S4 丢回执、网络重放、终态换号 `terminal_exists`、飞书同 `message_id` 重复投递 4 例；S5 五个违规守卫自测（`forbid_unconfirmed_outbound`、`forbid_revoked_submit`、`forbid_duplicate_terminal`、`forbid_history_overwrite`、`forbid_private_cross`，构造违规 17 项全部检出）与现实负路径 5 例（先审未确认、重复终态、覆盖历史、私有串题、撤权后新提交）。
+- 负控制与非零退出语义：任一未确认外发、撤权后新提交、重复终态、覆盖历史、私有串题，或把无现场证据的试用写成「已通过/合成用时」、试用表少于 5 对、缺门槛原文或章节，都会让脚本以非零退出码结束；本单还以 5 项文档变异自测确认文档检查会判失败。
+- 输出字段：每例输出含例号、模式、终态、插入操作（暂停/断线/恢复/重放等）、预期可见集合与实际可见集合（群消息、`room_report_public` 末行、`/delivery` 每行状态与次数、各视角 200/404）、模型调用次数、回执次数（outbox 行数、delivered 数、attempts 合计、`room_report_submit`/`room_report_receipt` 写出数）、恢复位置（原 `sourceEventId` 集合、本机待办版本与状态、最近确认的 phase/round/version、提示文本）、结果。
+- 实测结果：`check_group_reports.py` 全量第 1 遍退出 0、第 2 遍退出 0（44 例全过，分组 S1:12,S2:6,S3A:5,S3B:2,S3C:2,S3D:3,S4:4,S5:10；每组沙箱回收通过；文档一致性 配对行=5、文档负控制 5/5；单遍约 3.7 分钟）。回归均与基线一致：`check_collaboration.py` 退出 0（Fake 1/2/1/4/6/2/0/0、群消息 6/8/3/8/8/4/3/2）；`check_group.py` 退出 0；`check_group_ui.py` 退出 0（28 行 PASS）；`pytest tests -q` 退出 0、509 passed（与基线 509 一致；计划文字 495 是旧 base 估计）；`main.py --check` 退出 15。
+- 未覆盖项：服务端 availability 的 45 秒真实静默离线判定（以 `Inspect.offline`/`Inspect.lose` 覆盖客户端断线、待核对、退避与原编号重放）、真实网络切换/双机并发、真实 Codex CLI、真实飞书应用/群/成员目录/回执与限流退避、生产 Halo、真实员工无讲解试用。
+- 回退：删除 `tools/check_group_reports.py`、`docs/COLLAB-ACCEPTANCE.md` 与本节，并移除 `tools/group_sandbox.mts` 中 `reports`/`focus` 只读 probe 分支即可；该 probe 缺省时不改变回复键集合与顺序（保留 R01 `profile` 行为），Halo 零改动。
+- 与计划文字的出入（实测为准，详见 `docs/COLLAB-ACCEPTANCE.md` E 节）：pytest 以实测 509 为准（计划 495 为旧 base 估计）；`room_report_public` 实测每 (report, audience) 单行 UPDATE 且 `round+1`（不是保留多行），历史不可覆盖改判为 outbox 行逐字段不变 + public `round`/`occurredAtMs` 不回退 + terminal 封存字段不变；里程碑/持续模式的第二条进度走 `web` 通道仅网页公开（不推群）；`live` 暂停期间被拒的提交在服务端留 `cancelled/attempts=0` 行（从未尝试、从未公开），可见集合按此过滤；`interrupt` 的 `outcome` 为 `discarded`；S3 拆为 S3A–S3D 四个独立沙箱。
+- 新发现产品缺陷（未修，建议另开单）：Halo 合并窗口（`REPORT_MERGE_WINDOW_MS=60000`）对已送达同阶段 progress 后 60 秒内再次提交的同阶段进度做合并，并返回**被合并目标行**的回执（`merged:true`、旧 `artifactVersion`）；C03 设备端严格校验 `receipt.artifactVersion == payload.artifactVersion`，因此判「汇报回执与本地记录不一致」并转入 `unknown` 停止重发（真实触发：持续模式已发进展后 60 秒内修改进展并确认提交）。本单不放宽守卫、不改 Halo 与 `xinghuan/**`；S3C 改用阶段变化（progress→blocked）验证离线待核对与原编号重放。关联单待 Controller 另开（建议标题：汇报合并窗口回执版本与设备端校验不一致（C01↔C03））。
+- 详细报告：`docs/COLLAB-ACCEPTANCE.md`（A 自动化 / B 员工试用（未测）/ C 真实飞书能力（未测）/ D 界面与协议证据 / E 回退与局限）。
