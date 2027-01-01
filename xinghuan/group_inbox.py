@@ -79,6 +79,42 @@ ROOM_DEFAULT = {
 }
 TERMINAL_STATES = ("declined", "withdrawn", "expired")
 
+# B13 "my todos" on the desktop home: only minimal metadata ever reaches the home page.
+HOME_STATES = ("pending", "later", "accepted")
+HOME_TERMINAL = ("declined", "withdrawn", "expired", "done")
+HOME_STATE_TEXT = {
+    "pending": "待处理",
+    "later": "已暂缓",
+    "accepted": "待确认",
+    "declined": "已拒发",
+    "withdrawn": "已撤回",
+    "expired": "已过期",
+    "done": "已完成",
+}
+RESUME_STAGES = ("login", "codex", "session", "choose", "review", "blocked")
+HOME_MIN_KEYS = frozenset(
+    {"todoId", "roomId", "topicId", "state", "revision", "actions", "expiresAtMs"}
+)
+HOME_OPEN_LIMIT = 50
+HOME_TODO_SHORT = 8
+HOME_PROJECTION_KEYS = frozenset(
+    {
+        "todoId",
+        "short",
+        "roomId",
+        "roomLabel",
+        "roomShort",
+        "topicId",
+        "topicShort",
+        "state",
+        "stateText",
+        "revision",
+        "actions",
+        "expiresAtMs",
+        "publicSeq",
+    }
+)
+
 
 def _utf8(value):
     try:
@@ -171,6 +207,101 @@ def parse_inbox(data):
         )
         waiting = {"uid": waiting["uid"], "expiresAtMs": waiting["expiresAtMs"]}
     return {"todos": todos, "waiting": waiting}
+
+
+def parse_home_inbox(data):
+    """Strict room_inbox shape for the home page: own invitations plus waiting, nothing else."""
+    inbox = parse_inbox(data)
+    return {"invitations": inbox["todos"], "waiting": inbox["waiting"]}
+
+
+def valid_home_todo(todo, identity, now_ms):
+    """Only the logged-in employee's own live todos ever reach the home list."""
+    if not isinstance(todo, dict):
+        return False
+    if not (
+        isinstance(identity, (list, tuple))
+        and len(identity) == 3
+        and type(identity[1]) is str
+        and identity[1]
+    ):
+        return False
+    if todo.get("ownerUid") != identity[1]:
+        return False
+    if todo.get("state") not in HOME_STATES:
+        return False
+    expires = todo.get("expiresAtMs")
+    if type(expires) is not int or expires <= 0 or now_ms >= expires:
+        return False
+    return all(valid_id(todo.get(k)) for k in ("todoId", "roomId", "topicId"))
+
+
+def home_projection(todo, room_label, now_ms):
+    """Minimal home row whitelist: never question, material, draft, answer or requestId."""
+    if not isinstance(todo, dict) or todo.get("state") not in HOME_STATES:
+        return None
+    expires = todo.get("expiresAtMs")
+    if type(expires) is not int or expires <= 0 or now_ms >= expires:
+        return None
+    if not all(valid_id(todo.get(k)) for k in ("todoId", "roomId", "topicId")):
+        return None
+    label = room_label if type(room_label) is str else ""
+    row = {
+        "todoId": todo["todoId"],
+        "short": todo["todoId"][:HOME_TODO_SHORT],
+        "roomId": todo["roomId"],
+        "roomLabel": label,
+        "roomShort": label[:HOME_TODO_SHORT],
+        "topicId": todo["topicId"],
+        "topicShort": todo["topicId"][:HOME_TODO_SHORT],
+        "state": todo["state"],
+        "stateText": HOME_STATE_TEXT.get(todo["state"], todo["state"]),
+        "revision": todo.get("revision", 0),
+        "actions": list(todo.get("actions") or []),
+        "expiresAtMs": expires,
+    }
+    if type(todo.get("publicSeq")) is int and todo["publicSeq"] >= 1:
+        row["publicSeq"] = todo["publicSeq"]
+    return row
+
+
+def resume_plan(connected, codex_ready, candidates, own, availability, now_ms, expires_at_ms):
+    """Pure checklist for returning to the original question: only missing items, no side effects."""
+    cands = [dict(c) for c in (candidates or []) if isinstance(c, dict)]
+    out = {
+        "stage": "",
+        "missing": [],
+        "candidates": cands,
+        "selected": None,
+        "reason": "",
+        "availability": availability,
+        "ai_allowed": False,
+    }
+
+    def done(stage, missing=(), reason="", selected=None):
+        out.update(stage=stage, missing=list(missing), reason=reason, selected=selected)
+        out["ai_allowed"] = bool(stage == "review" and availability == "online")
+        return out
+
+    if connected is not True:
+        return done("login", ["login"], "请先连接星环茶室")
+    if codex_ready is not True:
+        return done(
+            "codex",
+            ["codex"],
+            "请先打开 Codex 桌面端并登录，左下角显示「Codex CLI 就绪」后再试",
+        )
+    if own is not True:
+        return done("blocked", [], "请核对本人待办")
+    if type(expires_at_ms) is int and expires_at_ms > 0 and now_ms >= expires_at_ms:
+        return done("blocked", [], "待办已过期")
+    if availability == "revoked":
+        return done("blocked", [], "授权已撤销，请重新连接星环茶室")
+    if not cands:
+        return done("session", ["session"], "还需：选择本次话题会话")
+    if len(cands) > 1:
+        return done("choose", [], "有多个可用会话，请手动选择本次要用的一个")
+    return done("review", [], "", cands[0])
 
 
 def parse_result(data):
@@ -686,3 +817,76 @@ class InboxBook:
                     )
                 self.put_room_unlocked(identity, room_id, enabled=False, available=False)
         return None
+
+
+class HomeBook:
+    """Sealed 'home_open' target only: {roomId, todoId, topicId, at} keyed by [site, uid, device].
+
+    Title, question, draft and answer are never stored here: the home list is re-read from
+    the server on every login, start or poll, so a switched employee or revoked invitation
+    disappears naturally. Old clients ignore the unknown record kind.
+    """
+
+    def __init__(self, store, now=time.time):
+        self.store, self.now = store, now
+
+    @staticmethod
+    def _identity(identity):
+        check(
+            isinstance(identity, (list, tuple))
+            and len(identity) == 3
+            and all(type(x) is str and 0 < len(x) <= 256 for x in identity),
+            "待办身份无效",
+        )
+        return list(identity)
+
+    def open_target(self, identity):
+        identity = self._identity(identity)
+        rec = self.store.group_state("home_open", identity)
+        if not isinstance(rec, dict):
+            return None
+        if not all(valid_id(rec.get(k)) for k in ("roomId", "todoId", "topicId")):
+            return None
+        at = rec.get("at")
+        return {
+            "roomId": rec["roomId"],
+            "todoId": rec["todoId"],
+            "topicId": rec["topicId"],
+            "at": at if isinstance(at, (int, float)) else 0,
+        }
+
+    def set_open_unlocked(self, identity, room_id, todo_id, topic_id, at=None):
+        identity = self._identity(identity)
+        check(self.store.db.in_transaction, "群任务状态需在事务内保存")
+        check(valid_id(room_id) and valid_id(todo_id) and valid_id(topic_id), "待办标识无效")
+        rec = {
+            "roomId": room_id,
+            "todoId": todo_id,
+            "topicId": topic_id,
+            "at": self.now() if at is None else at,
+        }
+        self.store.group_state("home_open", identity, rec)
+        return rec
+
+    def clear_open_unlocked(self, identity):
+        identity = self._identity(identity)
+        check(self.store.db.in_transaction, "群任务状态需在事务内保存")
+        self.store.group_drop("home_open", identity)
+
+    def clear_identity(self, identity):
+        identity = self._identity(identity)
+        with self.store.group_write():
+            self.store.group_drop("home_open", identity)
+
+    def purge(self, identity, now=None, valid=None):
+        """Drop the stored target when it expired or is no longer valid for this identity."""
+        rec = self.open_target(identity)
+        if rec is None:
+            return False
+        expired = valid is False
+        if callable(valid):
+            expired = not bool(valid(rec))
+        if expired:
+            self.clear_identity(identity)
+            return True
+        return False

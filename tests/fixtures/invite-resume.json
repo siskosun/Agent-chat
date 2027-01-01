@@ -1,0 +1,1018 @@
+{
+  "_about": "B13 home 'my todos' positive/negative protocol fixtures. All UUIDs, uids and titles are fictitious.",
+  "ids": {
+    "site": "fixture",
+    "owner": "owner-fixture",
+    "other": "other-fixture",
+    "device": "device-fixture",
+    "room": "12345678-1234-4123-a123-123456789abc",
+    "room2": "12345678-1234-4123-a123-123456789abd",
+    "topicA": "12345678-1234-4123-a123-123456789ab2",
+    "topicB": "12345678-1234-4123-a123-123456789ab3",
+    "agentA": "12345678-1234-4123-a123-123456789ab1",
+    "agentB": "12345678-1234-4123-a123-123456789ab4",
+    "tidA": "42345678-1234-4123-a123-123456789ab6",
+    "tidB": "42345678-1234-4123-a123-123456789ab7",
+    "requestId": "rfixture000000000000000000000001",
+    "todoPending": "22345678-1234-4123-a123-0000000000a1",
+    "todoLater": "22345678-1234-4123-a123-0000000000a2",
+    "todoAccepted": "22345678-1234-4123-a123-0000000000a3",
+    "todoDeclined": "22345678-1234-4123-a123-0000000000b1",
+    "todoWithdrawn": "22345678-1234-4123-a123-0000000000b2",
+    "todoExpired": "22345678-1234-4123-a123-0000000000b3",
+    "todoDone": "22345678-1234-4123-a123-0000000000b4",
+    "todoOther": "22345678-1234-4123-a123-0000000000c1",
+    "expiresAtMs": 4000000000000,
+    "nowMs": 1900000000000
+  },
+  "positive": {
+    "room_list": {
+      "agentsV2": true,
+      "rooms": [
+        {
+          "roomId": "12345678-1234-4123-a123-123456789abc",
+          "label": "12345678",
+          "state": "active",
+          "revision": 1,
+          "expiresAtMs": 4000000000000
+        },
+        {
+          "roomId": "12345678-1234-4123-a123-123456789abd",
+          "label": "87654321",
+          "state": "active",
+          "revision": 2,
+          "expiresAtMs": 4000000000000
+        }
+      ]
+    },
+    "room_agents_empty": {
+      "agentsV2": true,
+      "collabV1": true,
+      "agents": []
+    },
+    "room_agent_row": {
+      "agentsV2": true,
+      "collabV1": true,
+      "agents": [
+        {
+          "agentId": "12345678-1234-4123-a123-123456789ab1",
+          "alias": "A",
+          "roleText": "评审",
+          "state": "active",
+          "position": 1,
+          "boundHere": true,
+          "legacy": false,
+          "displayName": "虚构星火",
+          "topicId": "12345678-1234-4123-a123-123456789ab2",
+          "availability": "online",
+          "lastSeenAt": 1900000000000
+        }
+      ]
+    },
+    "room_agents_availability": {
+      "online": {
+        "agentId": "12345678-1234-4123-a123-123456789ab1",
+        "alias": "A",
+        "roleText": "评审",
+        "state": "active",
+        "position": 1,
+        "boundHere": true,
+        "legacy": false,
+        "displayName": "虚构星火",
+        "topicId": "12345678-1234-4123-a123-123456789ab2",
+        "availability": "online",
+        "lastSeenAt": 1900000000000
+      },
+      "offline": {
+        "agentId": "12345678-1234-4123-a123-123456789ab1",
+        "alias": "A",
+        "roleText": "评审",
+        "state": "active",
+        "position": 1,
+        "boundHere": true,
+        "legacy": false,
+        "displayName": "虚构星火",
+        "topicId": "12345678-1234-4123-a123-123456789ab2",
+        "availability": "offline",
+        "lastSeenAt": 1900000000000
+      },
+      "rechecking": {
+        "agentId": "12345678-1234-4123-a123-123456789ab1",
+        "alias": "A",
+        "roleText": "评审",
+        "state": "active",
+        "position": 1,
+        "boundHere": true,
+        "legacy": false,
+        "displayName": "虚构星火",
+        "topicId": "12345678-1234-4123-a123-123456789ab2",
+        "availability": "rechecking",
+        "lastSeenAt": 1900000000000
+      },
+      "revoked": {
+        "agentId": "12345678-1234-4123-a123-123456789ab1",
+        "alias": "A",
+        "roleText": "评审",
+        "state": "active",
+        "position": 1,
+        "boundHere": true,
+        "legacy": false,
+        "displayName": "虚构星火",
+        "topicId": "12345678-1234-4123-a123-123456789ab2",
+        "availability": "revoked",
+        "lastSeenAt": 1900000000000
+      }
+    },
+    "room_inbox": {
+      "invitations": [
+        {
+          "todoId": "22345678-1234-4123-a123-0000000000a1",
+          "roomId": "12345678-1234-4123-a123-123456789abc",
+          "topicId": "12345678-1234-4123-a123-123456789ab2",
+          "requestId": "rfixture000000000000000000000001",
+          "ownerUid": "owner-fixture",
+          "state": "pending",
+          "revision": 1,
+          "expiresAtMs": 4000000000000,
+          "actions": ["reply", "useAgent", "later", "decline", "withdraw"]
+        },
+        {
+          "todoId": "22345678-1234-4123-a123-0000000000a2",
+          "roomId": "12345678-1234-4123-a123-123456789abc",
+          "topicId": "12345678-1234-4123-a123-123456789ab2",
+          "requestId": "rfixture000000000000000000000002",
+          "ownerUid": "owner-fixture",
+          "state": "later",
+          "revision": 2,
+          "expiresAtMs": 4000000000000,
+          "actions": ["reply", "useAgent", "decline", "withdraw"]
+        },
+        {
+          "todoId": "22345678-1234-4123-a123-0000000000a3",
+          "roomId": "12345678-1234-4123-a123-123456789abc",
+          "topicId": "12345678-1234-4123-a123-123456789ab3",
+          "requestId": "rfixture000000000000000000000003",
+          "ownerUid": "owner-fixture",
+          "state": "accepted",
+          "revision": 3,
+          "expiresAtMs": 4000000000000,
+          "actions": ["reply", "useAgent", "withdraw"],
+          "publicSeq": 4
+        },
+        {
+          "todoId": "22345678-1234-4123-a123-0000000000b1",
+          "roomId": "12345678-1234-4123-a123-123456789abc",
+          "topicId": "12345678-1234-4123-a123-123456789ab2",
+          "requestId": "rfixture000000000000000000000004",
+          "ownerUid": "owner-fixture",
+          "state": "declined",
+          "revision": 1,
+          "expiresAtMs": 4000000000000,
+          "actions": []
+        },
+        {
+          "todoId": "22345678-1234-4123-a123-0000000000b2",
+          "roomId": "12345678-1234-4123-a123-123456789abc",
+          "topicId": "12345678-1234-4123-a123-123456789ab2",
+          "requestId": "rfixture000000000000000000000005",
+          "ownerUid": "owner-fixture",
+          "state": "withdrawn",
+          "revision": 1,
+          "expiresAtMs": 4000000000000,
+          "actions": []
+        },
+        {
+          "todoId": "22345678-1234-4123-a123-0000000000b3",
+          "roomId": "12345678-1234-4123-a123-123456789abc",
+          "topicId": "12345678-1234-4123-a123-123456789ab2",
+          "requestId": "rfixture000000000000000000000006",
+          "ownerUid": "owner-fixture",
+          "state": "expired",
+          "revision": 1,
+          "expiresAtMs": 4000000000000,
+          "actions": []
+        },
+        {
+          "todoId": "22345678-1234-4123-a123-0000000000b4",
+          "roomId": "12345678-1234-4123-a123-123456789abc",
+          "topicId": "12345678-1234-4123-a123-123456789ab2",
+          "requestId": "rfixture000000000000000000000007",
+          "ownerUid": "owner-fixture",
+          "state": "done",
+          "revision": 2,
+          "expiresAtMs": 4000000000000,
+          "actions": []
+        }
+      ],
+      "waiting": null
+    },
+    "resume": [
+      {
+        "name": "login",
+        "args": {
+          "connected": false,
+          "codex_ready": true,
+          "candidates": [],
+          "own": true,
+          "availability": "online",
+          "now_ms": 1900000000000,
+          "expires_at_ms": 4000000000000
+        },
+        "expect": {
+          "stage": "login",
+          "missing": ["login"],
+          "selected": null,
+          "ai_allowed": false
+        }
+      },
+      {
+        "name": "codex",
+        "args": {
+          "connected": true,
+          "codex_ready": false,
+          "candidates": [],
+          "own": true,
+          "availability": "online",
+          "now_ms": 1900000000000,
+          "expires_at_ms": 4000000000000
+        },
+        "expect": {
+          "stage": "codex",
+          "missing": ["codex"],
+          "selected": null,
+          "ai_allowed": false
+        }
+      },
+      {
+        "name": "session",
+        "args": {
+          "connected": true,
+          "codex_ready": true,
+          "candidates": [],
+          "own": true,
+          "availability": "online",
+          "now_ms": 1900000000000,
+          "expires_at_ms": 4000000000000
+        },
+        "expect": {
+          "stage": "session",
+          "missing": ["session"],
+          "selected": null,
+          "ai_allowed": false
+        }
+      },
+      {
+        "name": "choose",
+        "args": {
+          "connected": true,
+          "codex_ready": true,
+          "candidates": [
+            {
+              "key": "12345678-1234-4123-a123-123456789abc/12345678-1234-4123-a123-123456789ab1",
+              "agentId": "12345678-1234-4123-a123-123456789ab1",
+              "alias": "A",
+              "tid": "42345678-1234-4123-a123-123456789ab6",
+              "title": "虚构会话 A"
+            },
+            {
+              "key": "12345678-1234-4123-a123-123456789abc/12345678-1234-4123-a123-123456789ab4",
+              "agentId": "12345678-1234-4123-a123-123456789ab4",
+              "alias": "C",
+              "tid": "42345678-1234-4123-a123-123456789ab7",
+              "title": "虚构会话 C"
+            }
+          ],
+          "own": true,
+          "availability": "online",
+          "now_ms": 1900000000000,
+          "expires_at_ms": 4000000000000
+        },
+        "expect": {
+          "stage": "choose",
+          "missing": [],
+          "selected": null,
+          "ai_allowed": false,
+          "candidates": 2
+        }
+      },
+      {
+        "name": "review",
+        "args": {
+          "connected": true,
+          "codex_ready": true,
+          "candidates": [
+            {
+              "key": "12345678-1234-4123-a123-123456789abc/12345678-1234-4123-a123-123456789ab1",
+              "agentId": "12345678-1234-4123-a123-123456789ab1",
+              "alias": "A",
+              "tid": "42345678-1234-4123-a123-123456789ab6",
+              "title": "虚构会话 A"
+            }
+          ],
+          "own": true,
+          "availability": "online",
+          "now_ms": 1900000000000,
+          "expires_at_ms": 4000000000000
+        },
+        "expect": {
+          "stage": "review",
+          "missing": [],
+          "selected": "12345678-1234-4123-a123-123456789abc/12345678-1234-4123-a123-123456789ab1",
+          "ai_allowed": true
+        }
+      },
+      {
+        "name": "review_offline",
+        "args": {
+          "connected": true,
+          "codex_ready": true,
+          "candidates": [
+            {
+              "key": "12345678-1234-4123-a123-123456789abc/12345678-1234-4123-a123-123456789ab1",
+              "agentId": "12345678-1234-4123-a123-123456789ab1",
+              "alias": "A",
+              "tid": "42345678-1234-4123-a123-123456789ab6",
+              "title": "虚构会话 A"
+            }
+          ],
+          "own": true,
+          "availability": "offline",
+          "now_ms": 1900000000000,
+          "expires_at_ms": 4000000000000
+        },
+        "expect": {
+          "stage": "review",
+          "missing": [],
+          "selected": "12345678-1234-4123-a123-123456789abc/12345678-1234-4123-a123-123456789ab1",
+          "ai_allowed": false
+        }
+      },
+      {
+        "name": "review_rechecking",
+        "args": {
+          "connected": true,
+          "codex_ready": true,
+          "candidates": [
+            {
+              "key": "12345678-1234-4123-a123-123456789abc/12345678-1234-4123-a123-123456789ab1",
+              "agentId": "12345678-1234-4123-a123-123456789ab1",
+              "alias": "A",
+              "tid": "42345678-1234-4123-a123-123456789ab6",
+              "title": "虚构会话 A"
+            }
+          ],
+          "own": true,
+          "availability": "rechecking",
+          "now_ms": 1900000000000,
+          "expires_at_ms": 4000000000000
+        },
+        "expect": {
+          "stage": "review",
+          "missing": [],
+          "selected": "12345678-1234-4123-a123-123456789abc/12345678-1234-4123-a123-123456789ab1",
+          "ai_allowed": false
+        }
+      },
+      {
+        "name": "blocked_revoked",
+        "args": {
+          "connected": true,
+          "codex_ready": true,
+          "candidates": [
+            {
+              "key": "12345678-1234-4123-a123-123456789abc/12345678-1234-4123-a123-123456789ab1",
+              "agentId": "12345678-1234-4123-a123-123456789ab1",
+              "alias": "A",
+              "tid": "42345678-1234-4123-a123-123456789ab6",
+              "title": "虚构会话 A"
+            }
+          ],
+          "own": true,
+          "availability": "revoked",
+          "now_ms": 1900000000000,
+          "expires_at_ms": 4000000000000
+        },
+        "expect": {
+          "stage": "blocked",
+          "missing": [],
+          "selected": null,
+          "ai_allowed": false
+        }
+      },
+      {
+        "name": "blocked_expired",
+        "args": {
+          "connected": true,
+          "codex_ready": true,
+          "candidates": [],
+          "own": true,
+          "availability": "online",
+          "now_ms": 4000000000000,
+          "expires_at_ms": 4000000000000
+        },
+        "expect": {
+          "stage": "blocked",
+          "missing": [],
+          "selected": null,
+          "ai_allowed": false
+        }
+      },
+      {
+        "name": "blocked_not_own",
+        "args": {
+          "connected": true,
+          "codex_ready": true,
+          "candidates": [],
+          "own": false,
+          "availability": "online",
+          "now_ms": 1900000000000,
+          "expires_at_ms": 4000000000000
+        },
+        "expect": {
+          "stage": "blocked",
+          "missing": [],
+          "selected": null,
+          "ai_allowed": false
+        }
+      }
+    ],
+    "home_projection_strip": {
+      "todo": {
+        "todoId": "22345678-1234-4123-a123-0000000000a1",
+        "roomId": "12345678-1234-4123-a123-123456789abc",
+        "topicId": "12345678-1234-4123-a123-123456789ab2",
+        "requestId": "rfixture000000000000000000000001",
+        "ownerUid": "owner-fixture",
+        "state": "pending",
+        "revision": 1,
+        "expiresAtMs": 4000000000000,
+        "actions": ["reply", "useAgent", "later", "decline", "withdraw"],
+        "publicSeq": 2,
+        "question": "虚构原题：茶室邀请卡怎么做",
+        "draft": {"text": "虚构草稿"},
+        "answer": "虚构答复",
+        "text": "虚构正文",
+        "tid": "42345678-1234-4123-a123-123456789ab6",
+        "ref": "rr_fixture_ref",
+        "agentId": "12345678-1234-4123-a123-123456789ab1",
+        "unknown": true
+      },
+      "roomLabel": "12345678"
+    },
+    "home_todo_valid": {
+      "todo": {
+        "todoId": "22345678-1234-4123-a123-0000000000a1",
+        "roomId": "12345678-1234-4123-a123-123456789abc",
+        "topicId": "12345678-1234-4123-a123-123456789ab2",
+        "requestId": "rfixture000000000000000000000001",
+        "ownerUid": "owner-fixture",
+        "state": "pending",
+        "revision": 1,
+        "expiresAtMs": 4000000000000,
+        "actions": ["reply", "useAgent", "later", "decline", "withdraw"]
+      },
+      "identity": ["fixture", "owner-fixture", "device-fixture"],
+      "nowMs": 1900000000000
+    }
+  },
+  "negative": {
+    "room_inbox": [
+      {
+        "why": "unknown key tid on a todo",
+        "data": {
+          "invitations": [
+            {
+              "todoId": "22345678-1234-4123-a123-0000000000a1",
+              "roomId": "12345678-1234-4123-a123-123456789abc",
+              "topicId": "12345678-1234-4123-a123-123456789ab2",
+              "requestId": "rfixture000000000000000000000001",
+              "ownerUid": "owner-fixture",
+              "state": "pending",
+              "revision": 1,
+              "expiresAtMs": 4000000000000,
+              "actions": ["reply", "useAgent", "later", "decline", "withdraw"],
+              "tid": "42345678-1234-4123-a123-123456789ab6"
+            }
+          ],
+          "waiting": null
+        }
+      },
+      {
+        "why": "unknown key draft on a todo",
+        "data": {
+          "invitations": [
+            {
+              "todoId": "22345678-1234-4123-a123-0000000000a1",
+              "roomId": "12345678-1234-4123-a123-123456789abc",
+              "topicId": "12345678-1234-4123-a123-123456789ab2",
+              "requestId": "rfixture000000000000000000000001",
+              "ownerUid": "owner-fixture",
+              "state": "pending",
+              "revision": 1,
+              "expiresAtMs": 4000000000000,
+              "actions": ["reply", "useAgent", "later", "decline", "withdraw"],
+              "draft": {"text": "虚构草稿"}
+            }
+          ],
+          "waiting": null
+        }
+      },
+      {
+        "why": "unknown key answer on a todo",
+        "data": {
+          "invitations": [
+            {
+              "todoId": "22345678-1234-4123-a123-0000000000a1",
+              "roomId": "12345678-1234-4123-a123-123456789abc",
+              "topicId": "12345678-1234-4123-a123-123456789ab2",
+              "requestId": "rfixture000000000000000000000001",
+              "ownerUid": "owner-fixture",
+              "state": "pending",
+              "revision": 1,
+              "expiresAtMs": 4000000000000,
+              "actions": ["reply", "useAgent", "later", "decline", "withdraw"],
+              "answer": "虚构答复"
+            }
+          ],
+          "waiting": null
+        }
+      },
+      {
+        "why": "unknown key ref on a todo",
+        "data": {
+          "invitations": [
+            {
+              "todoId": "22345678-1234-4123-a123-0000000000a1",
+              "roomId": "12345678-1234-4123-a123-123456789abc",
+              "topicId": "12345678-1234-4123-a123-123456789ab2",
+              "requestId": "rfixture000000000000000000000001",
+              "ownerUid": "owner-fixture",
+              "state": "pending",
+              "revision": 1,
+              "expiresAtMs": 4000000000000,
+              "actions": ["reply", "useAgent", "later", "decline", "withdraw"],
+              "ref": "rr_fixture_ref"
+            }
+          ],
+          "waiting": null
+        }
+      },
+      {
+        "why": "unknown key text on a todo",
+        "data": {
+          "invitations": [
+            {
+              "todoId": "22345678-1234-4123-a123-0000000000a1",
+              "roomId": "12345678-1234-4123-a123-123456789abc",
+              "topicId": "12345678-1234-4123-a123-123456789ab2",
+              "requestId": "rfixture000000000000000000000001",
+              "ownerUid": "owner-fixture",
+              "state": "pending",
+              "revision": 1,
+              "expiresAtMs": 4000000000000,
+              "actions": ["reply", "useAgent", "later", "decline", "withdraw"],
+              "text": "虚构正文"
+            }
+          ],
+          "waiting": null
+        }
+      },
+      {
+        "why": "missing todoId",
+        "data": {
+          "invitations": [
+            {
+              "roomId": "12345678-1234-4123-a123-123456789abc",
+              "topicId": "12345678-1234-4123-a123-123456789ab2",
+              "requestId": "rfixture000000000000000000000001",
+              "ownerUid": "owner-fixture",
+              "state": "pending",
+              "revision": 1,
+              "expiresAtMs": 4000000000000,
+              "actions": ["reply", "useAgent", "later", "decline", "withdraw"]
+            }
+          ],
+          "waiting": null
+        }
+      },
+      {
+        "why": "missing topicId",
+        "data": {
+          "invitations": [
+            {
+              "todoId": "22345678-1234-4123-a123-0000000000a1",
+              "roomId": "12345678-1234-4123-a123-123456789abc",
+              "requestId": "rfixture000000000000000000000001",
+              "ownerUid": "owner-fixture",
+              "state": "pending",
+              "revision": 1,
+              "expiresAtMs": 4000000000000,
+              "actions": ["reply", "useAgent", "later", "decline", "withdraw"]
+            }
+          ],
+          "waiting": null
+        }
+      },
+      {
+        "why": "missing ownerUid",
+        "data": {
+          "invitations": [
+            {
+              "todoId": "22345678-1234-4123-a123-0000000000a1",
+              "roomId": "12345678-1234-4123-a123-123456789abc",
+              "topicId": "12345678-1234-4123-a123-123456789ab2",
+              "requestId": "rfixture000000000000000000000001",
+              "state": "pending",
+              "revision": 1,
+              "expiresAtMs": 4000000000000,
+              "actions": ["reply", "useAgent", "later", "decline", "withdraw"]
+            }
+          ],
+          "waiting": null
+        }
+      },
+      {
+        "why": "missing actions",
+        "data": {
+          "invitations": [
+            {
+              "todoId": "22345678-1234-4123-a123-0000000000a1",
+              "roomId": "12345678-1234-4123-a123-123456789abc",
+              "topicId": "12345678-1234-4123-a123-123456789ab2",
+              "requestId": "rfixture000000000000000000000001",
+              "ownerUid": "owner-fixture",
+              "state": "pending",
+              "revision": 1,
+              "expiresAtMs": 4000000000000
+            }
+          ],
+          "waiting": null
+        }
+      },
+      {
+        "why": "missing revision",
+        "data": {
+          "invitations": [
+            {
+              "todoId": "22345678-1234-4123-a123-0000000000a1",
+              "roomId": "12345678-1234-4123-a123-123456789abc",
+              "topicId": "12345678-1234-4123-a123-123456789ab2",
+              "requestId": "rfixture000000000000000000000001",
+              "ownerUid": "owner-fixture",
+              "state": "pending",
+              "expiresAtMs": 4000000000000,
+              "actions": ["reply", "useAgent", "later", "decline", "withdraw"]
+            }
+          ],
+          "waiting": null
+        }
+      },
+      {
+        "why": "non-UUID todoId",
+        "data": {
+          "invitations": [
+            {
+              "todoId": "not-a-uuid",
+              "roomId": "12345678-1234-4123-a123-123456789abc",
+              "topicId": "12345678-1234-4123-a123-123456789ab2",
+              "requestId": "rfixture000000000000000000000001",
+              "ownerUid": "owner-fixture",
+              "state": "pending",
+              "revision": 1,
+              "expiresAtMs": 4000000000000,
+              "actions": ["reply", "useAgent", "later", "decline", "withdraw"]
+            }
+          ],
+          "waiting": null
+        }
+      },
+      {
+        "why": "non-UUID topicId",
+        "data": {
+          "invitations": [
+            {
+              "todoId": "22345678-1234-4123-a123-0000000000a1",
+              "roomId": "12345678-1234-4123-a123-123456789abc",
+              "topicId": "topic",
+              "requestId": "rfixture000000000000000000000001",
+              "ownerUid": "owner-fixture",
+              "state": "pending",
+              "revision": 1,
+              "expiresAtMs": 4000000000000,
+              "actions": ["reply", "useAgent", "later", "decline", "withdraw"]
+            }
+          ],
+          "waiting": null
+        }
+      },
+      {
+        "why": "state out of range",
+        "data": {
+          "invitations": [
+            {
+              "todoId": "22345678-1234-4123-a123-0000000000a1",
+              "roomId": "12345678-1234-4123-a123-123456789abc",
+              "topicId": "12345678-1234-4123-a123-123456789ab2",
+              "requestId": "rfixture000000000000000000000001",
+              "ownerUid": "owner-fixture",
+              "state": "unknown",
+              "revision": 1,
+              "expiresAtMs": 4000000000000,
+              "actions": []
+            }
+          ],
+          "waiting": null
+        }
+      },
+      {
+        "why": "actions with an unknown action",
+        "data": {
+          "invitations": [
+            {
+              "todoId": "22345678-1234-4123-a123-0000000000a1",
+              "roomId": "12345678-1234-4123-a123-123456789abc",
+              "topicId": "12345678-1234-4123-a123-123456789ab2",
+              "requestId": "rfixture000000000000000000000001",
+              "ownerUid": "owner-fixture",
+              "state": "pending",
+              "revision": 1,
+              "expiresAtMs": 4000000000000,
+              "actions": ["reply", "auto"]
+            }
+          ],
+          "waiting": null
+        }
+      },
+      {
+        "why": "actions out of TODO_ACTIONS order",
+        "data": {
+          "invitations": [
+            {
+              "todoId": "22345678-1234-4123-a123-0000000000a1",
+              "roomId": "12345678-1234-4123-a123-123456789abc",
+              "topicId": "12345678-1234-4123-a123-123456789ab2",
+              "requestId": "rfixture000000000000000000000001",
+              "ownerUid": "owner-fixture",
+              "state": "pending",
+              "revision": 1,
+              "expiresAtMs": 4000000000000,
+              "actions": ["withdraw", "decline", "later", "useAgent", "reply"]
+            }
+          ],
+          "waiting": null
+        }
+      },
+      {
+        "why": "envelope with an extra key",
+        "data": {
+          "invitations": [],
+          "waiting": null,
+          "extra": true
+        }
+      },
+      {
+        "why": "waiting with a missing expiresAtMs",
+        "data": {
+          "invitations": [],
+          "waiting": {"uid": "owner-fixture"}
+        }
+      },
+      {
+        "why": "NUL in ownerUid",
+        "data": {
+          "invitations": [
+            {
+              "todoId": "22345678-1234-4123-a123-0000000000a1",
+              "roomId": "12345678-1234-4123-a123-123456789abc",
+              "topicId": "12345678-1234-4123-a123-123456789ab2",
+              "requestId": "rfixture000000000000000000000001",
+              "ownerUid": "owner\u0000fixture",
+              "state": "pending",
+              "revision": 1,
+              "expiresAtMs": 4000000000000,
+              "actions": ["reply", "useAgent", "later", "decline", "withdraw"]
+            }
+          ],
+          "waiting": null
+        }
+      },
+      {
+        "why": "overlong ownerUid",
+        "data": {
+          "invitations": [
+            {
+              "todoId": "22345678-1234-4123-a123-0000000000a1",
+              "roomId": "12345678-1234-4123-a123-123456789abc",
+              "topicId": "12345678-1234-4123-a123-123456789ab2",
+              "requestId": "rfixture000000000000000000000001",
+              "ownerUid": "ooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo",
+              "state": "pending",
+              "revision": 1,
+              "expiresAtMs": 4000000000000,
+              "actions": ["reply", "useAgent", "later", "decline", "withdraw"]
+            }
+          ],
+          "waiting": null
+        }
+      },
+      {
+        "why": "profileId too long",
+        "data": {
+          "invitations": [
+            {
+              "todoId": "22345678-1234-4123-a123-0000000000a1",
+              "roomId": "12345678-1234-4123-a123-123456789abc",
+              "topicId": "12345678-1234-4123-a123-123456789ab2",
+              "requestId": "rfixture000000000000000000000001",
+              "ownerUid": "owner-fixture",
+              "state": "pending",
+              "revision": 1,
+              "expiresAtMs": 4000000000000,
+              "actions": ["reply", "useAgent", "later", "decline", "withdraw"],
+              "profileId": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+            }
+          ],
+          "waiting": null
+        }
+      }
+    ],
+    "room_inbox_other_owner": {
+      "why": "a todo owned by another employee parses but is not valid for the logged-in identity",
+      "data": {
+        "invitations": [
+          {
+            "todoId": "22345678-1234-4123-a123-0000000000c1",
+            "roomId": "12345678-1234-4123-a123-123456789abc",
+            "topicId": "12345678-1234-4123-a123-123456789ab2",
+            "requestId": "rfixture000000000000000000000009",
+            "ownerUid": "other-fixture",
+            "state": "pending",
+            "revision": 1,
+            "expiresAtMs": 4000000000000,
+            "actions": ["reply", "useAgent", "later", "decline", "withdraw"]
+          }
+        ],
+        "waiting": null
+      },
+      "identity": ["fixture", "owner-fixture", "device-fixture"],
+      "nowMs": 1900000000000
+    },
+    "room_agents": [
+      {
+        "why": "collab row with an unknown key tid (rejected by parse_agent_row)",
+        "data": {
+          "agentsV2": true,
+          "collabV1": true,
+          "agents": [
+            {
+              "agentId": "12345678-1234-4123-a123-123456789ab1",
+              "alias": "A",
+              "roleText": "评审",
+              "state": "active",
+              "position": 1,
+              "boundHere": true,
+              "legacy": false,
+              "displayName": "虚构星火",
+              "topicId": "12345678-1234-4123-a123-123456789ab2",
+              "availability": "online",
+              "lastSeenAt": 1900000000000,
+              "tid": "42345678-1234-4123-a123-123456789ab6"
+            }
+          ]
+        }
+      },
+      {
+        "why": "collab row with an availability value out of range",
+        "data": {
+          "agentsV2": true,
+          "collabV1": true,
+          "agents": [
+            {
+              "agentId": "12345678-1234-4123-a123-123456789ab1",
+              "alias": "A",
+              "roleText": "评审",
+              "state": "active",
+              "position": 1,
+              "boundHere": true,
+              "legacy": false,
+              "displayName": "虚构星火",
+              "topicId": "12345678-1234-4123-a123-123456789ab2",
+              "availability": "sleepy",
+              "lastSeenAt": 1900000000000
+            }
+          ]
+        }
+      },
+      {
+        "why": "collab row missing collabV1 (plain shape check rejects the extra collab keys)",
+        "data": {
+          "agentsV2": true,
+          "agents": [
+            {
+              "agentId": "12345678-1234-4123-a123-123456789ab1",
+              "alias": "A",
+              "roleText": "评审",
+              "state": "active",
+              "position": 1,
+              "boundHere": true,
+              "legacy": false,
+              "displayName": "虚构星火",
+              "topicId": "12345678-1234-4123-a123-123456789ab2",
+              "availability": "online",
+              "lastSeenAt": 1900000000000
+            }
+          ]
+        }
+      },
+      {
+        "why": "agentsV2 not true",
+        "data": {"agentsV2": "true", "collabV1": true, "agents": []}
+      }
+    ],
+    "room_list": [
+      {
+        "why": "agentsV2 false",
+        "data": {
+          "agentsV2": false,
+          "rooms": [
+            {
+              "roomId": "12345678-1234-4123-a123-123456789abc",
+              "label": "12345678",
+              "state": "active",
+              "revision": 1,
+              "expiresAtMs": 4000000000000
+            }
+          ]
+        }
+      },
+      {
+        "why": "agentsV2 missing",
+        "data": {
+          "rooms": [
+            {
+              "roomId": "12345678-1234-4123-a123-123456789abc",
+              "label": "12345678",
+              "state": "active",
+              "revision": 1,
+              "expiresAtMs": 4000000000000
+            }
+          ]
+        }
+      },
+      {
+        "why": "room with an extra key",
+        "data": {
+          "agentsV2": true,
+          "rooms": [
+            {
+              "roomId": "12345678-1234-4123-a123-123456789abc",
+              "label": "12345678",
+              "state": "active",
+              "revision": 1,
+              "expiresAtMs": 4000000000000,
+              "slot": "A"
+            }
+          ]
+        }
+      },
+      {
+        "why": "room missing label",
+        "data": {
+          "agentsV2": true,
+          "rooms": [
+            {
+              "roomId": "12345678-1234-4123-a123-123456789abc",
+              "state": "active",
+              "revision": 1,
+              "expiresAtMs": 4000000000000
+            }
+          ]
+        }
+      }
+    ],
+    "home_projection_none": {
+      "why": "terminal state, expired todo or bad ids never produce a home row",
+      "todo_prefix": {
+        "todoId": "22345678-1234-4123-a123-0000000000b1",
+        "roomId": "12345678-1234-4123-a123-123456789abc",
+        "topicId": "12345678-1234-4123-a123-123456789ab2",
+        "ownerUid": "owner-fixture",
+        "revision": 1,
+        "expiresAtMs": 4000000000000,
+        "actions": []
+      },
+      "cases": [
+        {"why": "declined", "patch": {"state": "declined"}, "nowMs": 1900000000000},
+        {"why": "withdrawn", "patch": {"state": "withdrawn"}, "nowMs": 1900000000000},
+        {"why": "expired state", "patch": {"state": "expired"}, "nowMs": 1900000000000},
+        {"why": "done state", "patch": {"state": "done"}, "nowMs": 1900000000000},
+        {"why": "pending but past expiry", "patch": {"state": "pending"}, "nowMs": 4000000000000},
+        {
+          "why": "pending with non-UUID todoId",
+          "patch": {"state": "pending", "todoId": "nope"},
+          "nowMs": 1900000000000
+        }
+      ]
+    }
+  }
+}

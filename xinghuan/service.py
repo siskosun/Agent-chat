@@ -113,13 +113,19 @@ class Service(QObject):
                 return tea.accept(e, **args)
             if cmd == "tea_revoke":
                 self.group.unbind_all()
+                self.group.home_revoke()
                 tea.revoke()
                 for room in list(e.rooms.values()):
                     if room.wire.get("mode") == "tea":
                         room.cancel_pending = False
                         e.finish(room, "stopped", "已断开星环茶室")
                 return
-            if cmd in ("tea_decline", "tea_link", "tea_sync", "tea_roster"):
+            if cmd == "tea_sync":
+                result = tea.sync()
+                # A fresh device login lets the read-only home poll start right away.
+                self.group.wake()
+                return result
+            if cmd in ("tea_decline", "tea_link", "tea_roster"):
                 return getattr(tea, cmd[4:])(**args)
             raise Problem("未知茶室操作")
         if cmd == "connection":

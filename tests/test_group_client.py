@@ -1541,6 +1541,42 @@ class AgentsAPI:
         self.report_tamper = None
         self.report_receipt_lost = False
         self.report_clock = None
+        # B13 home opt-in: extra rooms with their own collab agents, plus smuggled rows; all
+        # empty by default so every existing test keeps the old single-room behaviour.
+        self.room_agents_extra = {}
+        self.gone_rooms = set()
+        self.inbox_gone = set()
+        self.leak = []
+        self.shared_topic = False  # B13 opt-in: allow two agents on the same topic (choice case)
+
+    def add_room(self, room, collab=True):
+        """B13 opt-in: register an extra room (with optional collab negotiation) for home polls."""
+        self.extra_rooms.append(dict(room))
+        self.room_agents_extra.setdefault(room["roomId"], {"collab": collab, "agents": {}})
+        return room
+
+    def add_room_agent(self, room_id, availability="online", alias="A", topic_id=None, uid="owner"):
+        """B13 opt-in: one own collab agent row in an extra room, to shape availability."""
+        meta = self.room_agents_extra.setdefault(room_id, {"collab": True, "agents": {}})
+        agent_id = self.new_id()
+        meta["agents"][agent_id] = {
+            "agentId": agent_id,
+            "alias": alias,
+            "uid": uid,
+            "device": "device",
+            "displayName": "虚构星火",
+            "topicId": topic_id,
+            "availability": availability,
+        }
+        return agent_id
+
+    def set_todo(self, todo_id, **changes):
+        """B13 opt-in: move a registered todo to another state or expiry."""
+        todo = self.todos[todo_id]
+        if "state" in changes:
+            self._todo_state(todo, changes.pop("state"))
+        todo.update(changes)
+        return deepcopy(todo)
 
     def config(self, secret="test"):
         return dict(self.devices[secret])
@@ -1570,8 +1606,8 @@ class AgentsAPI:
             if c["op"] == "room_result" and (agent is None or c["agentId"] == agent)
         ]
 
-    def add_todo(self, topic_id, state="pending", owner="owner", revision=1, expires=None):
-        """Register one PrivateTodo owned by `owner` in the current room."""
+    def add_todo(self, topic_id, state="pending", owner="owner", revision=1, expires=None, room=None):
+        """Register one PrivateTodo owned by `owner` in the current (or given) room."""
         todo_id = "22345678-1234-4123-a123-%012d" % (len(self.todos) + 1)
         actions = {
             "pending": ["reply", "useAgent", "later", "decline", "withdraw"],
@@ -1580,7 +1616,7 @@ class AgentsAPI:
         }.get(state, [])
         todo = {
             "todoId": todo_id,
-            "roomId": self.room["roomId"],
+            "roomId": room or self.room["roomId"],
             "topicId": topic_id,
             "requestId": "r" + "0" * 31,
             "ownerUid": owner,
@@ -1619,16 +1655,18 @@ class AgentsAPI:
         if not self.inbox_enabled or self.room["state"] == "ended":
             raise Gone("未找到当前邀请，可能已到期")
         if op == "room_inbox":
-            return {
-                "invitations": [
-                    deepcopy(t)
-                    for t in self.todos.values()
-                    if t["ownerUid"] == me["uid"]
-                    and t["roomId"] == body["roomId"]
-                    and t["state"] != "done"
-                ],
-                "waiting": None,
-            }
+            if body["roomId"] in self.inbox_gone or body["roomId"] in self.gone_rooms:
+                raise Gone("未找到当前邀请，可能已到期")
+            rows = [
+                deepcopy(t)
+                for t in self.todos.values()
+                if t["ownerUid"] == me["uid"]
+                and t["roomId"] == body["roomId"]
+                and t["state"] != "done"
+            ]
+            # B13 opt-in: smuggle rows the server should never have sent (other owners).
+            rows += [deepcopy(t) for t in self.leak if t.get("roomId") == body["roomId"]]
+            return {"invitations": rows, "waiting": None}
         if op == "room_receipt":
             job_id = body["jobId"]
             state = self.receipts.get(job_id, "delivered")
@@ -2197,7 +2235,38 @@ class AgentsAPI:
             }
         if op == "room_agents":
             if any(body["roomId"] == r["roomId"] for r in self.extra_rooms):
-                return {"agentsV2": True, "agents": []}
+                rid = body["roomId"]
+                if rid in self.gone_rooms:
+                    raise Gone("未找到当前邀请，可能已到期")
+                meta = self.room_agents_extra.get(rid)
+                if meta is None:
+                    return {"agentsV2": True, "agents": []}
+                collab = meta["collab"] and body.get("collabV1") is True
+                rows = []
+                for a in meta["agents"].values():
+                    if a["uid"] != me["uid"]:
+                        continue
+                    row = {
+                        "agentId": a["agentId"],
+                        "alias": a["alias"],
+                        "roleText": "评审",
+                        "state": "active",
+                        "position": ord(a["alias"]) - 64,
+                        "boundHere": a["device"] == me["id"],
+                        "legacy": False,
+                    }
+                    if collab:
+                        row.update(
+                            displayName=a["displayName"],
+                            topicId=a.get("topicId"),
+                            availability=a["availability"],
+                            lastSeenAt=1900000000000,
+                        )
+                    rows.append(row)
+                out = {"agentsV2": True, "agents": rows}
+                if collab:
+                    out["collabV1"] = True
+                return out
             if body["roomId"] != self.room["roomId"]:
                 raise Problem("未找到当前邀请，可能已到期")
             collab = self.collab and body.get("collabV1") is True
@@ -2291,7 +2360,7 @@ class AgentsAPI:
             if collab and topic is not None:
                 if topic in self.unavailable_topics:
                     raise Problem("话题不可用")
-                if any(
+                if not self.shared_topic and any(
                     other is not existing and topic in (other.get("topics") or [])
                     for other in self.agents.values()
                 ):

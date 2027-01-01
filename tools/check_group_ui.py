@@ -1,5 +1,6 @@
 """Exercise the real service and dialog with offline HTTP and Codex doubles."""
 
+import json
 import os
 import re
 import sys
@@ -1752,6 +1753,730 @@ def verify_report(home):
         assert not service.worker.is_alive()
 
 
+def verify_invite(home):
+    """B13: home 'my todos' is minimal and read-only, resume only fills missing items and
+    nothing is auto-sent; restart only reopens the review page; switch/withdraw/expire drop
+    rows; an offline identity keeps manual reply/later enabled but disables AI everywhere."""
+    t1 = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaa1"
+    t2 = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbb2"
+    t3 = "cccccccc-3333-4333-8333-ccccccccccc3"
+    draft = "虚构私稿哨兵：茶室折页要用米白宣纸"
+    manual = "虚构离线人工答复：先做白纸样张"
+    tip = "设备离线或待核对：人工回复与稍后处理仍可用；AI 入口已停用"
+
+    def strict_shape(api):
+        bodies = {
+            "room_list": {"op": "room_list", "agentsV2": True},
+            "room_agents": {
+                "op": "room_agents",
+                "roomId": V2_ID,
+                "agentsV2": True,
+                "collabV1": True,
+            },
+            "room_inbox": {
+                "op": "room_inbox",
+                "roomId": V2_ID,
+                "agentsV2": True,
+                "collabV1": True,
+            },
+        }
+        for op, body in bodies.items():
+            found = api.ops(op)
+            assert found, op
+            for call in found:
+                assert call == body, (op, call)
+
+    def rows_of(service):
+        return (service.last_group or {}).get("home") or {}
+
+    def row_texts(win):
+        return [win.tea.homelist.item(i).text() for i in range(win.tea.homelist.count())]
+
+    def select_row(win, todo_id):
+        for i in range(win.tea.homelist.count()):
+            meta = win.tea.homelist.item(i).data(Qt.ItemDataRole.UserRole) or {}
+            if meta.get("todoId") == todo_id:
+                win.tea.homelist.setCurrentRow(i)
+                app.processEvents()
+                return
+        raise AssertionError(("home row missing", todo_id))
+
+    def pick_thread(page, tid):
+        seen = []
+        choose_thread(tid, seen)
+        page.v2pick.click()
+        assert seen, "picker never opened"
+        wait(lambda: page.v2tid == tid)
+
+    # --- 1. Logged out: the home card is empty and sends no traffic at all. -----------
+    api0 = AgentsAPI()
+    api0.collab = True
+    api0.inbox = True
+    service0 = Service(home / "logged-out", TopicFake(), api0)
+    win0 = Main(service0, False, home=True)
+    try:
+        win0.show()
+        wait(
+            lambda: win0.tea.connectbtn.isVisible()
+            and win0.tea.homehint.text() == "连接星环茶室后显示你的待办"
+        )
+        assert win0.tea.homebox.isVisible() and win0.tea.hometitle.text() == "我的待办"
+        assert win0.tea.homelist.count() == 0
+        assert win0.tea.homeopen.text() == "继续处理" and not win0.tea.homeopen.isEnabled()
+        assert not win0.tea.groupbtn.isVisible()
+        time.sleep(0.5)
+        app.processEvents()
+        assert api0.calls == [], api0.calls
+        print("PASS invite home hidden/empty before login and zero home traffic until home watch")
+    finally:
+        win0.shutdown()
+        service0.worker.join(8)
+        assert not service0.worker.is_alive()
+
+    # --- 2-5. Logged in: zero home traffic until watch; resume guide; no auto send. ----
+    api = AgentsAPI()
+    api.collab = True
+    api.inbox = True
+    api.shared_topic = True  # two agents may name the same topic (explicit choice case)
+    vault = Vault(home / "main")
+    vault.device(api.config("test"))
+    vault.close()
+    client = TopicFake()
+    orig_diag = client.diagnose
+    diag = {"n": 0, "ok": True}
+
+    def diagnose():
+        diag["n"] += 1
+        if not diag["ok"]:
+            raise Problem("Codex 未就绪")
+        return orig_diag()
+
+    client.diagnose = diagnose
+    todo_a = api.add_todo(t1)
+    service = Service(home / "main", client, api)
+    win = Main(service, False)
+    win.resize(1000, 700)
+    bounds_ok = True
+    try:
+        win.show()
+        wait(lambda: win.tea.groupbtn.isVisible())
+        assert win.tea.homelist.count() == 0
+        time.sleep(0.8)
+        app.processEvents()
+        assert api.ops("room_list") == [] and api.ops("room_agents") == []
+        assert api.ops("room_inbox") == []
+        assert {c["op"] for c in api.calls} <= {"me", "inbox"}, api.calls
+        # Turning the home switch on starts the read-only poll; nothing is bound yet.
+        service.ask("group_home_watch", on=True)
+        wait(
+            lambda: win.tea.homelist.count() == 1
+            and win.tea.homeopen.isEnabled()
+            and win.tea.homehint.text() == "点「继续处理」只补齐缺失项，不会自动回答或发布"
+            and rows_of(service).get("rows")
+            and not (service.last_group or {}).get("busy")
+        )
+        hv = rows_of(service)
+        assert hv["enabled"] is True and hv["supported"] is True and hv["connected"] is True
+        assert hv["offline"] is False and hv["notice"] == "" and hv["restore"] is None
+        assert hv["open"] is None
+        row = hv["rows"][0]
+        assert set(row) == {
+            "roomId",
+            "todoId",
+            "topicId",
+            "short",
+            "roomShort",
+            "roomLabel",
+            "topicShort",
+            "state",
+            "stateText",
+            "revision",
+            "actions",
+            "expiresAtMs",
+            "opened",
+            "stage",
+        }, sorted(row)
+        assert row["todoId"] == todo_a["todoId"] and row["topicId"] == t1
+        assert row["stage"] == "session" and row["opened"] is False
+        assert row["stateText"] == "待处理" and row["roomShort"] == "12345678"
+        assert row["topicShort"] == "aaaaaaaa" and row["short"] == todo_a["todoId"][:8]
+        text = row_texts(win)[0]
+        assert text.startswith("12345678 · 话题 aaaaaaaa · 待处理 · "), text
+        assert text.endswith(" 到期"), text
+        for forbidden in (draft, client.tids[0], client.tids[1], "topicId", "ownerUid"):
+            assert forbidden not in text, forbidden
+        strict_shape(api)
+        assert api.ops("room_decide") == [] and api.ops("room_result") == []
+        assert client.sent == []
+        # The home card stays inside the page at the desktop sizes.
+        for width, height in ((1000, 700), (858, 610)):
+            win.resize(width, height)
+            app.processEvents()
+            assert (win.width(), win.height()) == (width, height), (win.width(), win.height())
+            assert_inside(
+                win.tea,
+                [
+                    win.tea.homebox,
+                    win.tea.hometitle,
+                    win.tea.homerefresh,
+                    win.tea.homehint,
+                    win.tea.homelist,
+                    win.tea.homeopen,
+                ],
+            )
+        win.resize(1000, 700)
+        app.processEvents()
+        print("PASS invite home lists minimal own todos after login without bindings")
+
+        # Codex is not ready yet: only the Codex hint, no navigation, no writes.
+        diag["ok"] = False
+        n = diag["n"]
+        time.sleep(0.1)
+        app.processEvents()
+        win.tea.homeopen.click()
+        wait(lambda: "请先打开 Codex 桌面端并登录" in win.tea.homehint.text())
+        assert win.tea.homehint.text() == (
+            "请先打开 Codex 桌面端并登录，左下角显示「Codex CLI 就绪」后再试"
+        )
+        assert diag["n"] == n + 1
+        page = win.tea.group
+        assert not page.isVisible() and page.resume is None
+        assert api.ops("room_agent_bind") == [] and api.ops("room_decide") == []
+        # Codex ready, no session yet: the guide lists only the missing bind/session step.
+        diag["ok"] = True
+        n = diag["n"]
+        win.tea.homeopen.click()
+        wait(
+            lambda: page.isVisible()
+            and page.prepbox.isVisible()
+            and page.prepinfo.text() == "继续原题还需：确认单独绑定并选择 Codex 会话"
+            and page.topicinput.text() == t1
+            and (page.state or {}).get("protocol") == "v2"
+        )
+        assert diag["n"] == n + 1
+        assert page.state.get("selected") is None
+        assert api.ops("room_agent_bind") == [] and api.ops("room_decide") == []
+        assert client.sent == []
+        prep = [
+            page.prepbox,
+            page.prepinfo,
+            page.prepback,
+            page.v2rooms,
+            page.v2alias,
+            page.v2role,
+            page.v2pick,
+            page.v2consent,
+            page.v2bind,
+            page.topicswitch,
+            page.status,
+        ]
+        for width in (565, 480):
+            page.resize(width, 760)
+            app.processEvents()
+            assert page.width() == width, page.width()
+            assert page.prepbox.isVisible() and page.prepinfo.isVisible()
+            assert page.prepback.isVisible()
+            assert_inside(page, prep)
+        page.resize(565, 760)
+        app.processEvents()
+        # One confirmed bind + session pick: straight to the review page, zero decide.
+        pick_thread(page, client.tids[0])
+        page.v2consent.setChecked(True)
+        outcome = click_message("确认单独绑定", expect="确认单独绑定")
+        page.v2bind.click()
+        wait(
+            lambda: outcome == [True]
+            and page.agents.count() == 1
+            and page.state.get("selected")
+            and page.state.get("collab") is True
+            and not page.state.get("busy")
+            and not page.state.get("pending")
+        )
+        agent_key = page.state.get("selected")
+        agent_a = page.state.get("agentId")
+        assert agent_key and agent_a
+        wait(
+            lambda: (page.resume or {}).get("stage") == "review"
+            and not page.prepbox.isVisible()
+            and page.inboxbox.isVisible()
+            and (page.state.get("inbox") or {}).get("selected") == todo_a["todoId"]
+            and not page.state.get("busy")
+        )
+        assert page.inboxtoggle.isVisible() and page.inboxtoggle.text() == "关闭本房待办"
+        assert "话题 aaaaaaaa" in page.inboxinfo.text()
+        assert (rows_of(service).get("open") or {}) == {
+            "roomId": V2_ID,
+            "todoId": todo_a["todoId"],
+        }
+        assert rows_of(service)["rows"][0]["opened"] is True
+        assert len(api.ops("room_agent_bind")) == 1
+        assert api.ops("room_decide") == [] and api.ops("room_result") == []
+        assert client.sent == [] and diag["n"] == n + 1
+        wait(lambda: win.tea.homeopen.text() == "继续核对" and win.tea.homeopen.isEnabled())
+        # A local draft stays local: not in rows, hints or any request.
+        page.inboxedit.setPlainText(draft)
+        assert page.inboxsend.isEnabled()
+        page.inboxsave.click()
+        wait(
+            lambda: any(
+                t["todoId"] == todo_a["todoId"] and ((t.get("draft") or {}).get("text") == draft)
+                for t in (service.last_group.get("inbox") or {}).get("todos") or []
+            )
+            and not page.state.get("busy")
+        )
+        assert draft not in json.dumps(rows_of(service), ensure_ascii=False)
+        assert draft not in "\n".join(row_texts(win)) and draft not in win.tea.homehint.text()
+        assert draft not in str(api.calls)
+        assert client.tids[0] not in str(api.calls) and client.tids[1] not in str(api.calls)
+        print(
+            "PASS invite resume guides only missing codex/session then enters review "
+            "with one bind and zero decide"
+        )
+
+        # Repeated open: single match returns straight to review, no bind/decide/diagnose.
+        binds = len(api.ops("room_agent_bind"))
+        diag_n = diag["n"]
+        for _ in range(3):
+            win.tea.homeopen.click()
+            time.sleep(0.15)
+            app.processEvents()
+            assert (page.resume or {}).get("stage") == "review"
+            assert not page.prepbox.isVisible() and page.inboxbox.isVisible()
+            assert not page.state.get("busy")
+        assert len(api.ops("room_agent_bind")) == binds == 1
+        assert api.ops("room_decide") == [] and api.ops("room_result") == []
+        assert diag["n"] == diag_n and client.sent == []
+        assert service.group.v2.auto_once is None
+        assert not (service.last_group or {}).get("auto")
+        assert rows_of(service)["open"] == {"roomId": V2_ID, "todoId": todo_a["todoId"]}
+
+        # A second agent on the same topic makes two candidates: the owner must choose.
+        page.v2alias.setCurrentText("C")
+        page.v2role.setText("评审")
+        page.topicinput.setText(t1)
+        pick_thread(page, client.tids[1])
+        page.v2consent.setChecked(True)
+        outcome = click_message("确认单独绑定", expect="确认单独绑定")
+        page.v2bind.click()
+        wait(
+            lambda: outcome == [True]
+            and page.agents.count() == 2
+            and len((service.last_group or {}).get("agents") or []) == 2
+            and not page.state.get("busy")
+            and not page.state.get("pending")
+        )
+        by_alias = {a["alias"]: a for a in service.last_group["agents"]}
+        key_c, agent_c = by_alias["C"]["key"], by_alias["C"]["agentId"]
+        assert agent_c != agent_a and len(api.ops("room_agent_bind")) == 2
+        select_row(win, todo_a["todoId"])
+        win.tea.homeopen.click()
+        wait(
+            lambda: page.isVisible()
+            and page.prepbox.isVisible()
+            and (page.resume or {}).get("stage") == "choose"
+            and page.prepinfo.text() == "有多个可用会话，请手动选择本次要用的一个"
+            and page.topiccombo.count() == 2
+            and page.topicswitch.text() == "使用所选会话"
+            and not page.state.get("busy")
+        )
+        assert {c["key"] for c in page.resume["candidates"]} == {agent_key, key_c}
+        assert len(api.ops("room_agent_bind")) == 2
+        assert api.ops("room_decide") == [] and client.sent == []
+        idx = next(
+            i
+            for i in range(page.topiccombo.count())
+            if (page.topiccombo.itemData(i) or {}).get("key") == key_c
+        )
+        page.topiccombo.setCurrentIndex(idx)
+        app.processEvents()
+        wait(lambda: page.topicswitch.isEnabled())
+        page.topicswitch.click()
+        wait(
+            lambda: (page.resume or {}).get("stage") == "review"
+            and not page.prepbox.isVisible()
+            and page.inboxbox.isVisible()
+            and page.state.get("selected") == key_c
+            and (page.state.get("inbox") or {}).get("selected") == todo_a["todoId"]
+            and not page.state.get("busy")
+        )
+        assert (page.resume.get("selected") or {}).get("key") == key_c
+        assert len(api.ops("room_agent_bind")) == 2 and diag["n"] == diag_n
+        assert api.ops("room_decide") == [] and api.ops("room_result") == []
+        assert client.sent == []
+        assert rows_of(service)["open"] == {"roomId": V2_ID, "todoId": todo_a["todoId"]}
+        print(
+            "PASS invite resume single match returns to review; "
+            "multiple candidates require explicit choice"
+        )
+
+        # Switching the selected binding only changes local display: no answer is sent.
+        page.agents.setCurrentIndex(page.agents.findData(agent_key))
+        wait(lambda: page.state.get("selected") == agent_key and not page.state.get("busy"))
+        assert api.ops("room_decide") == [] and api.ops("room_result") == []
+        assert api.todos[todo_a["todoId"]]["state"] == "pending" and client.sent == []
+        assert service.group.v2.auto_once is None
+
+        # Offline: last rows stay, the offline hint shows, clicking never auto-sends.
+        api.error = Offline("断网")
+        win.tea.homerefresh.click()
+        wait(
+            lambda: rows_of(service).get("offline") is True
+            and win.tea.homehint.text() == "网络异常，待办列表可能不是最新"
+            and win.tea.homelist.count() == 1
+        )
+        assert [r["todoId"] for r in rows_of(service)["rows"]] == [todo_a["todoId"]]
+        select_row(win, todo_a["todoId"])
+        win.tea.homeopen.click()
+        wait(
+            lambda: (page.resume or {}).get("stage") == "choose"
+            and page.prepbox.isVisible()
+            and not page.state.get("busy")
+        )
+        if page.inboxbox.isVisible():
+            assert not page.inboxagent.isEnabled() and not page.inboxauto.isEnabled()
+        assert api.ops("room_decide") == [] and api.ops("room_result") == []
+        assert client.sent == [] and service.group.v2.auto_once is None
+        api.error = None
+        win.tea.homerefresh.click()
+        wait(
+            lambda: rows_of(service).get("offline") is False
+            and rows_of(service).get("notice") == ""
+        )
+        for call in api.calls:
+            blob = json.dumps(call, ensure_ascii=False)
+            assert draft not in blob and client.tids[0] not in blob and client.tids[1] not in blob
+            assert "ref" not in call and "return" not in call
+        strict_shape(api)
+        assert draft not in json.dumps(rows_of(service), ensure_ascii=False)
+        assert draft not in "\n".join(row_texts(win)) and draft not in win.tea.homehint.text()
+        print("PASS invite resume repeated open and offline/switch-topic never auto send")
+    finally:
+        win.shutdown()
+        service.worker.join(8)
+        assert not service.worker.is_alive()
+
+    # --- 6. Restart: only the review page is restored; the draft stays; nothing sent. --
+    api_d = AgentsAPI()
+    api_d.collab = True
+    api_d.inbox = True
+    vault = Vault(home / "restart")
+    vault.device(api_d.config("test"))
+    vault.close()
+    client_d = TopicFake()
+    todo_d = api_d.add_todo(t1)
+    draft_d = "虚构私稿哨兵：重启后仍保留的草稿"
+    service_d = Service(home / "restart", client_d, api_d)
+    win_d = Main(service_d, False, home=True)
+    try:
+        win_d.show()
+        wait(
+            lambda: win_d.tea.groupbtn.isVisible()
+            and win_d.tea.homelist.count() == 1
+            and win_d.tea.homeopen.isEnabled()
+        )
+        win_d.tea.homeopen.click()
+        page_d = win_d.tea.group
+        wait(
+            lambda: page_d.isVisible()
+            and page_d.prepbox.isVisible()
+            and page_d.prepinfo.text() == "继续原题还需：确认单独绑定并选择 Codex 会话"
+            and page_d.topicinput.text() == t1
+        )
+        pick_thread(page_d, client_d.tids[0])
+        page_d.v2consent.setChecked(True)
+        outcome = click_message("确认单独绑定", expect="确认单独绑定")
+        page_d.v2bind.click()
+        wait(
+            lambda: outcome == [True]
+            and (page_d.resume or {}).get("stage") == "review"
+            and not page_d.prepbox.isVisible()
+            and page_d.inboxbox.isVisible()
+            and page_d.state.get("selected")
+            and (page_d.state.get("inbox") or {}).get("selected") == todo_d["todoId"]
+            and not page_d.state.get("busy")
+        )
+        page_d.inboxedit.setPlainText(draft_d)
+        page_d.inboxsave.click()
+        wait(
+            lambda: any(
+                t["todoId"] == todo_d["todoId"]
+                and ((t.get("draft") or {}).get("text") == draft_d)
+                for t in (service_d.last_group.get("inbox") or {}).get("todos") or []
+            )
+            and win_d.tea.homeopen.text() == "继续核对"
+        )
+        assert len(api_d.ops("room_agent_bind")) == 1
+        assert api_d.ops("room_decide") == [] and client_d.sent == []
+    finally:
+        win_d.shutdown()
+        service_d.worker.join(8)
+        assert not service_d.worker.is_alive()
+    service_d2 = Service(home / "restart", client_d, api_d)
+    win_d2 = Main(service_d2, False, home=True)
+    try:
+        win_d2.show()
+        page_d2 = win_d2.tea.group
+        wait(
+            lambda: page_d2.isVisible()
+            and (service_d2.last_group or {}).get("protocol") == "v2"
+            and (page_d2.resume or {}).get("stage") == "review"
+            and not page_d2.prepbox.isVisible()
+            and page_d2.inboxbox.isVisible()
+            and page_d2.inboxedit.toPlainText() == draft_d
+            and (rows_of(service_d2).get("open") or {})
+            == {"roomId": V2_ID, "todoId": todo_d["todoId"]}
+            and rows_of(service_d2).get("restore") is None
+        )
+        assert page_d2.state.get("selected") and not page_d2.state.get("busy")
+        assert len(api_d.ops("room_agent_bind")) == 1
+        assert api_d.ops("room_decide") == [] and api_d.ops("room_result") == []
+        assert client_d.sent == [] and service_d2.group.v2.auto_once is None
+        assert api_d.todos[todo_d["todoId"]]["state"] == "pending"
+        assert draft_d not in json.dumps(rows_of(service_d2), ensure_ascii=False)
+        time.sleep(0.5)
+        app.processEvents()
+        assert api_d.ops("room_decide") == [] and client_d.sent == []
+        print("PASS invite restart restores review page only and never sends")
+    finally:
+        win_d2.shutdown()
+        service_d2.worker.join(8)
+        assert not service_d2.worker.is_alive()
+
+    # --- 7. Switching employee clears the card; withdrawn/expired rows disappear. -----
+    class LinkAPI(AgentsAPI):
+        link_uid = "other"
+        link_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+
+        def post(self, path, secret, body):
+            if path == "/duet/start":
+                self.devices[secret] = {
+                    "site": self.site,
+                    "secret": secret,
+                    "uid": self.link_uid,
+                    "id": self.link_id,
+                    "pub": body["pub"],
+                }
+                return {"id": self.link_id}
+            return super().post(path, secret, body)
+
+    api_e = LinkAPI()
+    api_e.collab = True
+    api_e.inbox = True
+    vault = Vault(home / "switch")
+    vault.device(api_e.config("test"))
+    vault.close()
+    client_e = TopicFake()
+    own = api_e.add_todo(t1, owner="owner")
+    service_e = Service(home / "switch", client_e, api_e)
+    win_e = Main(service_e, False, home=True)
+    try:
+        win_e.show()
+        wait(
+            lambda: win_e.tea.groupbtn.isVisible()
+            and win_e.tea.homelist.count() == 1
+            and "话题 aaaaaaaa" in win_e.tea.homelist.item(0).text()
+            and win_e.tea.homeopen.isEnabled()
+        )
+        # Disconnect the first employee through the real confirmation dialog.
+        seen = []
+        outcome = click_message("断开", seen=seen, expect="断开")
+        win_e.tea.disconnect()
+        assert outcome == [True] and seen
+        wait(
+            lambda: win_e.tea.homehint.text() == "连接星环茶室后显示你的待办"
+            and win_e.tea.homelist.count() == 0
+            and not win_e.tea.groupbtn.isVisible()
+            and not win_e.tea.homeopen.isEnabled()
+            and rows_of(service_e).get("rows") == []
+        )
+        assert (service_e.engine.tea.config or {}) == {}
+        assert api_e.ops("room_decide") == []
+        # Link this computer from the home page again; the double answers as the other employee.
+        win_e.tea.connectbtn.click()
+        wait(
+            lambda: (service_e.engine.tea.config or {}).get("uid") == "other"
+            and win_e.tea.groupbtn.isVisible()
+        )
+        wait(
+            lambda: rows_of(service_e).get("connected") is True
+            and rows_of(service_e).get("enabled") is True
+            and rows_of(service_e).get("rows") == []
+            and rows_of(service_e).get("open") is None
+            and win_e.tea.homelist.count() == 0
+            and win_e.tea.homehint.text() == "暂无待办，收到邀请后会出现在这里"
+        )
+        assert own["todoId"] not in json.dumps(rows_of(service_e))
+        assert "aaaaaaaa" not in "\n".join(row_texts(win_e))
+        # The new employee's own todo appears; withdrawing it drops the home row.
+        other = api_e.add_todo(t2, owner="other")
+        win_e.tea.homerefresh.click()
+        wait(
+            lambda: win_e.tea.homelist.count() == 1
+            and "话题 bbbbbbbb" in win_e.tea.homelist.item(0).text()
+            and "待处理" in win_e.tea.homelist.item(0).text()
+        )
+        assert own["todoId"] not in json.dumps(rows_of(service_e))
+        api_e.set_todo(other["todoId"], state="withdrawn")
+        win_e.tea.homerefresh.click()
+        wait(
+            lambda: win_e.tea.homelist.count() == 0
+            and win_e.tea.homehint.text() == "暂无待办，收到邀请后会出现在这里"
+            and rows_of(service_e).get("rows") == []
+        )
+        # An expired todo is filtered out of the home list even while still stored.
+        expired = api_e.add_todo(t3, owner="other")
+        win_e.tea.homerefresh.click()
+        wait(
+            lambda: win_e.tea.homelist.count() == 1
+            and "话题 cccccccc" in win_e.tea.homelist.item(0).text()
+        )
+        api_e.set_todo(expired["todoId"], expiresAtMs=int(time.time() * 1000) - 1000)
+        win_e.tea.homerefresh.click()
+        wait(
+            lambda: win_e.tea.homelist.count() == 0
+            and win_e.tea.homehint.text() == "暂无待办，收到邀请后会出现在这里"
+            and rows_of(service_e).get("rows") == []
+        )
+        assert api_e.ops("room_decide") == [] and api_e.ops("room_result") == []
+        assert client_e.sent == []
+        print("PASS invite switch employee/revoke-expire clears home row")
+    finally:
+        win_e.shutdown()
+        service_e.worker.join(8)
+        assert not service_e.worker.is_alive()
+
+    # --- 8. Offline/rechecking across two topics: AI off everywhere, manual stays on. -
+    api_c = AgentsAPI()
+    api_c.collab = True
+    api_c.inbox = True
+    vault = Vault(home / "topics")
+    vault.device(api_c.config("test"))
+    vault.close()
+    client_c = TopicFake()
+    todo_c1 = api_c.add_todo(t1)
+    todo_c2 = api_c.add_todo(t2)
+    service_c = Service(home / "topics", client_c, api_c)
+    win_c = Main(service_c, False, home=True)
+    try:
+        win_c.show()
+        wait(lambda: win_c.tea.groupbtn.isVisible() and win_c.tea.homelist.count() == 2)
+        page_c = win_c.tea.group
+        win_c.tea.groupbtn.click()
+        page_c.resize(565, 760)
+        page_c.refresh.click()
+        wait(
+            lambda: (service_c.last_group or {}).get("protocol") == "v2"
+            and page_c.v2rooms.count() == 1
+            and not page_c.state.get("busy")
+        )
+        page_c.topicswitch.click()
+        wait(
+            lambda: V2_ID in ((service_c.last_group or {}).get("collabRooms") or [])
+            and page_c.topicbox.isVisible()
+            and "请粘贴话题编号" in page_c.topicstate.text()
+            and page_c.v2bind.isEnabled()
+            and not page_c.state.get("busy")
+        )
+        # Bind A on t1 and C on t2, each to its own completed local session.
+        page_c.topicinput.setText(t1)
+        page_c.v2alias.setCurrentText("A")
+        page_c.v2role.setText("评审")
+        pick_thread(page_c, client_c.tids[0])
+        page_c.v2consent.setChecked(True)
+        wait(lambda: page_c.v2bind.isEnabled() and not page_c.state.get("busy"))
+        outcome = click_message("确认单独绑定", expect="确认单独绑定")
+        page_c.v2bind.click()
+        wait(
+            lambda: outcome == [True]
+            and page_c.agents.count() == 1
+            and (service_c.last_group or {}).get("collab") is True
+            and not page_c.state.get("busy")
+            and not page_c.state.get("pending")
+        )
+        page_c.v2alias.setCurrentText("C")
+        page_c.topicinput.setText(t2)
+        pick_thread(page_c, client_c.tids[1])
+        page_c.v2consent.setChecked(True)
+        wait(lambda: page_c.v2bind.isEnabled() and not page_c.state.get("busy"))
+        outcome2 = click_message("确认单独绑定", expect="确认单独绑定")
+        page_c.v2bind.click()
+        wait(
+            lambda: outcome2 == [True]
+            and page_c.agents.count() == 2
+            and len((service_c.last_group or {}).get("agents") or []) == 2
+            and not page_c.state.get("busy")
+            and not page_c.state.get("pending")
+        )
+        by_alias = {a["alias"]: a for a in service_c.last_group["agents"]}
+        key_a2, agent_a2 = by_alias["A"]["key"], by_alias["A"]["agentId"]
+        key_c2 = by_alias["C"]["key"]
+        assert api_c.agents[agent_a2]["topics"] == [t1] and len(api_c.agents) == 2
+        wait(lambda: win_c.tea.homeopen.isEnabled())
+        select_row(win_c, todo_c1["todoId"])
+        win_c.tea.homeopen.click()
+        wait(
+            lambda: (page_c.resume or {}).get("stage") == "review"
+            and not page_c.prepbox.isVisible()
+            and page_c.inboxbox.isVisible()
+            and page_c.state.get("selected") == key_a2
+            and (page_c.state.get("inbox") or {}).get("selected") == todo_c1["todoId"]
+            and not page_c.state.get("busy")
+        )
+        # One topic reports offline: the whole identity is gated on every topic.
+        api_c.agents[agent_a2]["availability"] = "offline"
+        page_c.refresh.click()
+        wait(
+            lambda: page_c.state.get("gated") is True
+            and page_c.state.get("availability") == "offline"
+            and not page_c.state.get("busy")
+            and not page_c.inboxagent.isEnabled()
+            and not page_c.inboxauto.isEnabled()
+        )
+        page_c.inboxedit.setPlainText(manual)
+        app.processEvents()
+        wait(lambda: page_c.inboxsend.isEnabled() and page_c.inboxlater.isEnabled())
+        assert page_c.inboxdecline.isEnabled() and page_c.inboxwithdraw.isEnabled()
+        assert tip in page_c.inboxinfo.text()
+        # The other binding/topic is still reported online by the server, yet the identity
+        # aggregate keeps AI off there too; manual reply and later stay enabled.
+        page_c.agents.setCurrentIndex(page_c.agents.findData(key_c2))
+        wait(
+            lambda: page_c.state.get("selected") == key_c2
+            and page_c.state.get("availability") == "online"
+            and page_c.state.get("gated") is True
+            and not page_c.state.get("busy")
+        )
+        idx = page_c.inboxcombo.findData(todo_c2["todoId"])
+        assert idx >= 0
+        page_c.inboxcombo.setCurrentIndex(idx)
+        wait(
+            lambda: (page_c.state.get("inbox") or {}).get("selected") == todo_c2["todoId"]
+            and page_c.inboxcombo.currentData() == todo_c2["todoId"]
+            and not page_c.state.get("busy")
+        )
+        page_c.inboxedit.setPlainText(manual + " B")
+        app.processEvents()
+        wait(
+            lambda: not page_c.inboxagent.isEnabled()
+            and not page_c.inboxauto.isEnabled()
+            and page_c.inboxsend.isEnabled()
+            and page_c.inboxlater.isEnabled()
+        )
+        assert tip in page_c.inboxinfo.text()
+        assert api_c.ops("room_decide") == [] and api_c.ops("room_result") == []
+        assert client_c.sent == [] and service_c.group.v2.auto_once is None
+        assert api_c.todos[todo_c1["todoId"]]["state"] == "pending"
+        assert api_c.todos[todo_c2["todoId"]]["state"] == "pending"
+        print("PASS invite offline disables AI buttons while manual send and later stay enabled")
+    finally:
+        win_c.shutdown()
+        service_c.worker.join(8)
+        assert not service_c.worker.is_alive()
+
+    assert bounds_ok
+    print("PASS invite home bounds 1000x700 / 858x610 / 480x760 inside page")
+
+
 def message_safe(page, *needles):
     texts = [
         page.status.text(),
@@ -1772,3 +2497,4 @@ if __name__ == "__main__":
         verify_topic(Path(tmp) / "topic")
         verify_inbox(Path(tmp) / "inbox")
         verify_report(Path(tmp) / "report")
+        verify_invite(Path(tmp) / "invite")

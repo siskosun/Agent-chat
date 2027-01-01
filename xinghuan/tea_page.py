@@ -148,6 +148,39 @@ class TeaPage(QWidget):
         head.addWidget(self.groupbtn)
         head.addWidget(self.account)
         base.addLayout(head)
+        # B13 home "my todos": minimal metadata only, read-only, manual continue.
+        self.home = {}
+        self.home_sig = None
+        self.codex_ok = None
+        self._home_restoring = False
+        self.homebox = panel()
+        self.homebox.setObjectName("homebox")
+        hl = box(self.homebox, pad=(17, 12, 17, 12), gap=8)
+        homehead = row()
+        self.hometitle = label("我的待办", 17, INK, 700)
+        self.hometitle.setObjectName("hometitle")
+        homehead.addWidget(self.hometitle)
+        homehead.addStretch()
+        self.homerefresh = btn("刷新", self.home_refresh, "link", h=30)
+        self.homerefresh.setObjectName("homerefresh")
+        homehead.addWidget(self.homerefresh)
+        hl.addLayout(homehead)
+        self.homehint = label("连接星环茶室后显示你的待办", 13, GRAY, 400, True)
+        self.homehint.setObjectName("homehint")
+        hl.addWidget(self.homehint)
+        self.homelist = QListWidget()
+        self.homelist.setObjectName("homelist")
+        self.homelist.setMaximumHeight(112)
+        self.homelist.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.homelist.currentRowChanged.connect(self.home_buttons)
+        self.homelist.itemClicked.connect(self.home_pick)
+        self.homelist.itemDoubleClicked.connect(self.home_pick)
+        hl.addWidget(self.homelist)
+        self.homeopen = btn("继续处理", self.home_continue, "primary", h=36)
+        self.homeopen.setObjectName("homeopen")
+        self.homeopen.setEnabled(False)
+        hl.addWidget(self.homeopen)
+        base.addWidget(self.homebox)
         self.linkcard = panel()
         l = box(self.linkcard, pad=22, gap=14)
         l.addWidget(label("用星环茶室连接同事", 19, INK, 700))
@@ -347,6 +380,151 @@ class TeaPage(QWidget):
         self.groupbtn.setVisible(available)
         if not available:
             self.group.hide()
+        home = state.get("home")
+        if isinstance(home, dict):
+            self.home_update(home)
+
+    def update_codex(self, ok):
+        """Read-only Codex readiness hint for the home card; never replaces home_open checks."""
+        self.codex_ok = bool(ok)
+
+    def home_refresh(self):
+        def done(_, err):
+            if err:
+                self.homehint.setText(err)
+
+        self.service.ask("group_home_refresh", done)
+
+    def home_pick(self, item):
+        if item is not None and self.homelist.currentItem() is not item:
+            self.homelist.setCurrentItem(item)
+        self.home_buttons()
+
+    def home_buttons(self, *args):
+        if not hasattr(self, "homeopen"):
+            return
+        item = self.homelist.currentItem()
+        meta = item.data(Qt.ItemDataRole.UserRole) if item else None
+        enabled = bool(self.home.get("enabled")) and self.connected and bool(meta)
+        self.homeopen.setEnabled(enabled)
+        self.homeopen.setText("继续核对" if meta and meta.get("opened") else "继续处理")
+
+    def home_update(self, home):
+        if not isinstance(home, dict):
+            return
+        restore = home.get("restore")
+        home = dict(home)
+        home["restore"] = None
+        self.home = home
+        connected = bool(self.connected)
+        enabled = bool(home.get("enabled"))
+        rows = home.get("rows") or []
+        opened = home.get("open") or {}
+        if not connected:
+            hint = "连接星环茶室后显示你的待办"
+        elif not enabled:
+            hint = home.get("notice") or "当前服务端未启用话题协作，首页待办不可用"
+        elif home.get("offline"):
+            hint = home.get("notice") or "网络异常，待办列表可能不是最新"
+        elif rows:
+            hint = home.get("notice") or "点「继续处理」只补齐缺失项，不会自动回答或发布"
+        elif home.get("notice"):
+            hint = home["notice"]
+        else:
+            hint = "暂无待办，收到邀请后会出现在这里"
+        self.homehint.setText(hint)
+        keep = None
+        item = self.homelist.currentItem()
+        if item is not None:
+            keep = (item.data(Qt.ItemDataRole.UserRole) or {}).get("todoId")
+        data = []
+        for todo_row in rows:
+            stamp = time.strftime("%m-%d %H:%M", time.localtime(todo_row["expiresAtMs"] / 1000))
+            text = (
+                f"{todo_row.get('roomShort') or '房间'} · 话题 {todo_row.get('topicShort') or ''}"
+                f" · {todo_row.get('stateText') or todo_row.get('state') or ''} · {stamp} 到期"
+            )
+            is_open = opened.get("todoId") == todo_row.get("todoId")
+            if is_open:
+                text += " · 上次未完成"
+            meta = {
+                "roomId": todo_row["roomId"],
+                "todoId": todo_row["todoId"],
+                "topicId": todo_row.get("topicId"),
+                "opened": is_open,
+            }
+            data.append((text, meta))
+        sig = [x[0] for x in data]
+        if self.home_sig != sig:
+            self.home_sig = sig
+            self.homelist.blockSignals(True)
+            try:
+                self.homelist.clear()
+                for text, meta in data:
+                    entry = QListWidgetItem(text)
+                    entry.setData(Qt.ItemDataRole.UserRole, meta)
+                    entry.setToolTip(text)
+                    self.homelist.addItem(entry)
+            finally:
+                self.homelist.blockSignals(False)
+            target = -1
+            if keep:
+                target = next((i for i, (_, m) in enumerate(data) if m["todoId"] == keep), -1)
+            if target < 0 and opened.get("todoId"):
+                target = next(
+                    (i for i, (_, m) in enumerate(data) if m["todoId"] == opened["todoId"]), -1
+                )
+            if target < 0 and data:
+                target = 0
+            if target >= 0:
+                self.homelist.setCurrentRow(target)
+        self.home_buttons()
+        if (
+            isinstance(restore, dict)
+            and restore.get("roomId")
+            and restore.get("todoId")
+            and restore.get("stage") == "review"
+            and connected
+            and not self._home_restoring
+        ):
+            self._home_restoring = True
+            self._home_continue(restore["roomId"], restore["todoId"])
+
+    def home_continue(self):
+        item = self.homelist.currentItem()
+        meta = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if not meta:
+            return
+        self._home_continue(meta["roomId"], meta["todoId"])
+
+    def _home_continue(self, room_id, todo_id):
+        self.service.ask("group_home_open", self._home_done, roomId=room_id, todoId=todo_id)
+
+    def _home_done(self, result, err):
+        self._home_restoring = False
+        if err:
+            self.homehint.setText(err)
+            self.message(err)
+            return
+        if not isinstance(result, dict):
+            return
+        stage = result.get("stage")
+        if stage == "login":
+            self.homehint.setText("请先连接星环茶室")
+            self.connectbtn.setFocus()
+            self.area.verticalScrollBar().setValue(0)
+            return
+        if stage == "codex":
+            self.homehint.setText(result.get("message") or "请先打开 Codex 桌面端并登录")
+            return
+        if stage == "blocked":
+            self.homehint.setText(result.get("message") or "授权已撤销，请重新连接星环茶室")
+            return
+        if stage in ("session", "choose", "review"):
+            self.group.open_resume(result)
+            self.group.show()
+            self.group.raise_()
+            self.group.activateWindow()
 
     def update_account(self, status):
         if self.device != status["device"] or (self.connected and not status["connected"]):
@@ -386,6 +564,7 @@ class TeaPage(QWidget):
                 self.selection()
         self.message(status["error"])
         self.render()
+        self.home_update(self.home)
 
     def selection(self):
         self.seats[INBOX].clear()

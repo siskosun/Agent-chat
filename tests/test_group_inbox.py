@@ -508,19 +508,37 @@ def test_local_gates_refuse_before_any_network(box):
     assert e.g.view()["inbox"]["paused"] is True
     with pytest.raises(Problem):
         e.g.command("todo_decide", todoId=todo_id, action="later", rev=1)
-    # Offline binding: refused too.
+    # Offline binding (#38): AI entries stay refused, manual later/reply remain allowed.
     e.api.room["state"] = "active"
     e.clock.add(6)
     e.pump(e.g, 8)
     e.api.agents[e.agent]["availability"] = "offline"
     e.clock.add(16)
     e.pump(e.g, 8)
+    assert e.g.view()["availability"] == "offline"
     with pytest.raises(Problem):
-        e.g.command("todo_decide", todoId=todo_id, action="later", rev=1)
+        e.g.command("todo_decide", todoId=todo_id, action="useAgent", rev=1)
     assert len(calls(e.api, "room_decide")) == base
-    assert e.api.todos[todo_id]["state"] == "pending"
-    assert events  # bindings stay intact
     assert e.todo()["draft"]["text"] == "正文"
+    e.g.command("todo_decide", todoId=todo_id, action="later", rev=1)
+    e.drain()
+    offline_calls = calls(e.api, "room_decide")
+    assert len(offline_calls) == base + 1
+    sent = offline_calls[-1]
+    assert set(sent) == {
+        "op",
+        "roomId",
+        "agentsV2",
+        "collabV1",
+        "inviteId",
+        "requestId",
+        "expectedRevision",
+        "action",
+    }
+    assert sent["action"] == "later" and sent["inviteId"] == todo_id
+    assert "text" not in sent and "agentId" not in sent
+    assert e.api.todos[todo_id]["state"] == "later"
+    assert events  # bindings stay intact
 
 
 # -- E. unknown receipt: same request id, byte-identical replay, single public answer --

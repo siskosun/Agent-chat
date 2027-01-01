@@ -1,6 +1,7 @@
 """Modeless controls for the active public discussion."""
 
 import time
+from copy import deepcopy
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QLineEdit, QPlainTextEdit, QWidget
@@ -194,6 +195,18 @@ class GroupPage(QDialog):
         topic_actions.addStretch()
         topic_actions.addWidget(self.topicswitch)
         layout.addLayout(topic_actions)
+        # B13 resume guide: only missing items are listed; review page shows no guide.
+        self.prepbox = QWidget()
+        self.prepbox.setObjectName("prepbox")
+        prep_line = row(self.prepbox)
+        self.prepinfo = label("", 13, RUST, 500, True)
+        self.prepinfo.setObjectName("prepinfo")
+        self.prepback = btn("返回待办", self.close_resume, "link", h=30)
+        self.prepback.setObjectName("prepback")
+        prep_line.addWidget(self.prepinfo, 1)
+        prep_line.addWidget(self.prepback)
+        layout.addWidget(self.prepbox)
+        self.prepbox.setVisible(False)
         # B05 private todos; hidden unless agentsV2 + collabV1 + bound (+ enabled for the box).
         self.inboxtoggle = btn("开启本房待办", self.todo_toggle, "link", h=30)
         layout.addWidget(self.inboxtoggle)
@@ -416,6 +429,10 @@ class GroupPage(QDialog):
         self.report_cur_version = None
         self.previous = None
         self.v2previous = None
+        self.resume = None
+        self._resume_sig = None
+        self._resume_selecting = False
+        self._resume_sel_pending = False
         self.v2rooms_sig = None
         self.v2agents_sig = None
         self.v2tid = None
@@ -613,6 +630,10 @@ class GroupPage(QDialog):
             self.ask("topic_probe", roomId=room.get("roomId"))
             return
         topic_id, tid, kind = self._topic_choice()
+        if kind == "resume":
+            entry = self.topiccombo.currentData() if self.topiccombo.count() else {}
+            self._resume_choose(entry if isinstance(entry, dict) else {})
+            return
         if kind == "candidate":
             self.ask("topic_use", agentId=state.get("agentId"), jobId=state.get("jid"), topicId=topic_id)
             return
@@ -833,6 +854,28 @@ class GroupPage(QDialog):
             return
         self.topicinput.setEnabled(not busy)
         entries = self._topic_entries(state)
+        resume_choose = (
+            self.resume is not None
+            and self.resume.get("stage") == "choose"
+            and room_id == self.resume.get("roomId")
+        )
+        if resume_choose:
+            # Several valid sessions for this topic: the owner chooses explicitly, never guessed.
+            entries = [
+                (
+                    (
+                        f"候选 {c.get('alias') or ''} · 话题 {(self.resume.get('topicId') or '')[:8]}"
+                        f" · {c.get('title') or '可用会话'}"
+                    ),
+                    {
+                        "kind": "resume",
+                        "key": c.get("key"),
+                        "agentId": c.get("agentId"),
+                        "tid": c.get("tid"),
+                    },
+                )
+                for c in self.resume.get("candidates") or []
+            ]
         sig = (state.get("selected"), tuple((text, str(data)) for text, data in entries))
         if sig != self.topiccombo_sig:
             self.topiccombo_sig = sig
@@ -876,7 +919,12 @@ class GroupPage(QDialog):
         blocked = busy or state.get("stopping") or state.get("halted")
         self.topicpick.setEnabled(not blocked and not gated)
         self.topicnew.setEnabled(not blocked and not gated)
-        if topic_status == "ambiguous":
+        if resume_choose:
+            self.topicswitch.setText("使用所选会话")
+            self.topicswitch.setEnabled(
+                not busy and kind == "resume" and not state.get("stopping")
+            )
+        elif topic_status == "ambiguous":
             self.topicswitch.setText("使用所选话题")
             self.topicswitch.setEnabled(not busy and kind == "candidate" and not state.get("stopping"))
         elif kind == "new" or kind == "record" or self.topictid:
@@ -1058,6 +1106,7 @@ class GroupPage(QDialog):
         self._render_topic(state, bound, collab, busy, rows)
         self._render_inbox(state, bound, collab, busy)
         self._render_report(state, bound, collab, busy)
+        self._render_resume(state)
         mode = "自动讨论" if state.get("auto") else "逐条确认"
         prefix = f"{state['label']} · {state['alias']} · {mode}  " if bound else ""
         message = {
@@ -1067,6 +1116,164 @@ class GroupPage(QDialog):
             "preview": "请核对公开回复",
         }.get(phase, "等待群内点名" if bound else "请刷新房间")
         self.status.setText(prefix + (state.get("message") or message) + self._session_suffix(state))
+
+    # -- B13 resume / return to the original question --------------------------
+
+    def open_resume(self, result):
+        if not isinstance(result, dict):
+            return
+        stage = result.get("stage")
+        if stage not in ("session", "choose", "review"):
+            return
+        self.resume = {
+            "roomId": result.get("roomId"),
+            "todoId": result.get("todoId"),
+            "topicId": result.get("topicId"),
+            "stage": stage,
+            "prep": result.get("prep"),
+            "selected": result.get("candidate") if isinstance(result.get("candidate"), dict) else None,
+            "candidates": deepcopy(result.get("candidates") or []),
+        }
+        self._resume_sig = None
+        self._resume_selecting = False
+        self._resume_sel_pending = False
+        self._apply_resume()
+        self._render_resume(self.state or {})
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def close_resume(self):
+        self.resume = None
+        self._resume_sig = None
+        self.prepbox.setVisible(False)
+
+    def _apply_resume(self):
+        r = self.resume
+        state = self.state or {}
+        if not r or state.get("protocol") != "v2":
+            return
+        room_id = r.get("roomId")
+        rooms = state.get("rooms") or []
+        idx = next((i for i, x in enumerate(rooms) if x.get("roomId") == room_id), -1)
+        if idx >= 0 and self.v2rooms.currentIndex() != idx and not state.get("busy"):
+            self.v2rooms.setCurrentIndex(idx)
+        if r.get("stage") in ("review", "choose"):
+            keys = []
+            sel = r.get("selected")
+            if isinstance(sel, dict) and sel.get("key"):
+                keys.append(sel["key"])
+            keys += [c.get("key") for c in r.get("candidates") or [] if c.get("key")]
+            known = {a.get("key") for a in state.get("agents") or []}
+            keys = [k for k in keys if k in known]
+            if keys and state.get("selected") != keys[0] and not self._resume_selecting:
+                self._resume_selecting = True
+                self.service.ask("group_select", self._resume_selected, key=keys[0])
+
+    def _resume_selected(self, _result, _error):
+        self._resume_selecting = False
+
+    def _resume_recheck(self):
+        r = self.resume
+        if not r:
+            return
+
+        def done(result, error):
+            if error:
+                self.prepinfo.setText(error)
+                return
+            if isinstance(result, dict) and result.get("stage") in ("session", "choose", "review"):
+                self.open_resume(result)
+            elif isinstance(result, dict) and result.get("message"):
+                self.prepinfo.setText(result["message"])
+
+        self.service.ask("group_home_open", done, roomId=r.get("roomId"), todoId=r.get("todoId"))
+
+    def _resume_choose(self, item):
+        r = self.resume or {}
+        if not r.get("roomId") or not r.get("todoId") or not item.get("key"):
+            return
+
+        def done(result, error):
+            if error:
+                self.prepinfo.setText(error)
+                return
+            if isinstance(result, dict) and result.get("stage") in ("session", "choose", "review"):
+                self.open_resume(result)
+            elif isinstance(result, dict) and result.get("message"):
+                self.prepinfo.setText(result["message"])
+
+        self.service.ask(
+            "group_home_open", done, roomId=r["roomId"], todoId=r["todoId"], key=item["key"]
+        )
+
+    def _render_resume(self, state):
+        r = self.resume
+        if state.get("protocol") != "v2" or not r:
+            self.prepbox.setVisible(False)
+            return
+        stage = r.get("stage")
+        if stage == "review":
+            self.prepbox.setVisible(False)
+            room_id = r.get("roomId")
+            todo_id = r.get("todoId")
+            bar = state.get("inbox") or {}
+            if bar.get("selected") == todo_id:
+                # The resume target is on screen once; afterwards the owner is free to
+                # switch to another todo without the page pulling the selection back.
+                self._resume_sel_pending = True
+            elif (
+                state.get("roomId") == room_id
+                and state.get("selected")
+                and bar.get("enabled")
+                and todo_id
+                and not self._resume_sel_pending
+                and any(t.get("todoId") == todo_id for t in bar.get("todos") or [])
+            ):
+                self._resume_sel_pending = True
+                self.ask(
+                    "todo_select",
+                    todoId=todo_id,
+                    roomId=state.get("roomId"),
+                    agentId=state.get("agentId"),
+                )
+            return
+        self.prepbox.setVisible(True)
+        if stage == "choose":
+            text = "有多个可用会话，请手动选择本次要用的一个"
+        elif r.get("prep") == "bind":
+            text = "继续原题还需：确认单独绑定并选择 Codex 会话"
+        else:
+            text = "继续原题还需：选择本次话题会话"
+        self.prepinfo.setText(text)
+        room_id = r.get("roomId")
+        rooms = state.get("rooms") or []
+        idx = next((i for i, x in enumerate(rooms) if x.get("roomId") == room_id), -1)
+        if idx >= 0 and self.v2rooms.currentIndex() != idx and not state.get("busy"):
+            self.v2rooms.setCurrentIndex(idx)
+        if stage == "session" and r.get("prep") == "bind" and not self.topicinput.text().strip():
+            self.topicinput.setText(r.get("topicId") or "")
+        agents = [a for a in state.get("agents") or [] if a.get("roomId") == room_id]
+        sig = (
+            stage,
+            state.get("selected"),
+            (state.get("session") or {}).get("tid"),
+            tuple((a["key"], a.get("pending"), tuple(a.get("topicIds") or [])) for a in agents),
+        )
+        if sig != self._resume_sig:
+            self._resume_sig = sig
+            if (
+                stage == "session"
+                and not state.get("busy")
+                and any(
+                    not a.get("pending")
+                    and not a.get("stop")
+                    and not a.get("halted")
+                    and a.get("collab")
+                    for a in agents
+                )
+            ):
+                self._resume_recheck()
 
     # -- private todos (B05) ---------------------------------------------------
 
@@ -1139,6 +1346,12 @@ class GroupPage(QDialog):
             lines.append("回执：" + TODO_RECEIPT_TEXT.get(todo["receipt"], todo["receipt"]))
         if bar.get("notice"):
             lines.append(bar["notice"])
+        availability = state.get("availability")
+        if state.get("collab") and (
+            availability in ("offline", "rechecking")
+            or (availability == "online" and state.get("gated"))
+        ):
+            lines.append("设备离线或待核对：人工回复与稍后处理仍可用；AI 入口已停用")
         if not bar.get("available", True):
             lines.append("服务端未启用待办能力或房间不可用，待办已暂停")
         if todo.get("state") in ("declined", "withdrawn", "expired"):
@@ -1150,30 +1363,40 @@ class GroupPage(QDialog):
         bar = state.get("inbox") or {}
         todo = self._todo_current()
         actions = list((todo or {}).get("actions") or [])
-        online = (
-            state.get("availability") == "online"
-            and not state.get("gated")
-            and not state.get("stopped")
-        )
-        can = bool(
+        availability = state.get("availability")
+        # Offline/rechecking keeps manual reply/later/decline/withdraw; AI entries stay off.
+        manual = bool(
             todo is not None
             and not blocked
+            and not state.get("stopped")
             and bar.get("available", True)
             and not bar.get("paused")
             and bar.get("state") == "active"
-            and online
+            and availability in ("online", "offline", "rechecking")
+        )
+        ai = bool(
+            manual
+            and availability == "online"
+            and not state.get("gated")
+            and not (state.get("home") or {}).get("offline")
+            and (state.get("home") or {}).get("ai_allowed") is not False
         )
         draft = (todo or {}).get("draft") or {}
         text = self.inboxedit.toPlainText().strip()
         self.inboxedit.setReadOnly(bool(blocked) or "reply" not in actions)
         self.inboxsave.setEnabled(bool(todo is not None and "reply" in actions and not blocked))
-        self.inboxagent.setEnabled(bool(can and "useAgent" in actions))
+        self.inboxagent.setEnabled(bool(ai and "useAgent" in actions))
         self.inboxsend.setEnabled(
-            bool(can and "reply" in actions and not (todo or {}).get("stale") and (text or draft.get("text")))
+            bool(
+                manual
+                and "reply" in actions
+                and not (todo or {}).get("stale")
+                and (text or draft.get("text"))
+            )
         )
-        self.inboxlater.setEnabled(bool(can and "later" in actions))
-        self.inboxdecline.setEnabled(bool(can and "decline" in actions))
-        self.inboxwithdraw.setEnabled(bool(can and "withdraw" in actions))
+        self.inboxlater.setEnabled(bool(manual and "later" in actions))
+        self.inboxdecline.setEnabled(bool(manual and "decline" in actions))
+        self.inboxwithdraw.setEnabled(bool(manual and "withdraw" in actions))
         self.inboxcheck.setEnabled(
             bool(
                 todo is not None
@@ -1185,7 +1408,7 @@ class GroupPage(QDialog):
         self.inboxauto.blockSignals(True)
         self.inboxauto.setChecked(bool((todo or {}).get("autoOnce")))
         self.inboxauto.blockSignals(False)
-        self.inboxauto.setEnabled(bool(can and "useAgent" in actions))
+        self.inboxauto.setEnabled(bool(ai and "useAgent" in actions))
 
     def _render_inbox(self, state, bound, collab, busy):
         bar = state.get("inbox") or {}
@@ -1887,6 +2110,7 @@ class GroupPage(QDialog):
             self.inboxbox,
             self.reporttoggle,
             self.reportbox,
+            self.prepbox,
         ):
             w.setVisible(False)
         self.inbox_sig = None
