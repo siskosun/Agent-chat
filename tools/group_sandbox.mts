@@ -267,6 +267,76 @@ try {
     );
     return rows[0];
   };
+  // W06 (#7): optional read-only sync probe, only requested by check_group_w06.py.
+  // It never writes and never returns private draft bodies: only row facts and
+  // text length / sha256 over the public sync, outbox, summary and timeline tables.
+  const syncProbe = async () => {
+    const q = async (sql: string, params: any[] = []) =>
+      (await db.pool.query(sql, params)).rows;
+    const rooms = await q(`
+      SELECT id::text AS "roomId", owner, state, revision, sync_policy,
+             sync_proposal, origin, chat_id AS "chatId",
+             floor(extract(epoch FROM expires)*1000)::float8 AS "expiresAtMs"
+        FROM room ORDER BY revision, id`);
+    const outboxRows = await q(`
+      SELECT id::text AS "id", room::text AS "room", revision, seq, category,
+             channel, state, attempts, needs_check AS "needsCheck",
+             remote_id AS "remoteId", text
+        FROM room_outbox ORDER BY seq, id`);
+    const outbox = outboxRows.map((row: any) => {
+      const { text, ...rest } = row;
+      return {
+        ...rest,
+        textLen: [...String(text)].length,
+        textSha256: sha256(String(text)),
+      };
+    });
+    const summaryRows = await q(`
+      SELECT id::text AS "id", room::text AS "room", owner_uid AS "ownerUid",
+             agent_id::text AS "agentId", state, floor_seq AS "floorSeq",
+             from_seq AS "fromSeq", to_seq AS "toSeq", text
+        FROM room_summary ORDER BY created_at, id`);
+    const summary = summaryRows.map((row: any) => {
+      const { text, ...rest } = row;
+      return {
+        ...rest,
+        textLen: [...String(text)].length,
+        textSha256: sha256(String(text)),
+      };
+    });
+    const topics = await q(`
+      SELECT id::text AS "id", room::text AS "room", title, state
+        FROM room_topic ORDER BY created_at NULLS LAST, id`);
+    const events = await q(`
+      SELECT e.seq, e.room::text AS "room", e.topic_id::text AS "topicId",
+             e.kind, e.actor, e.source, e.author_uid AS "authorUid",
+             (SELECT CASE WHEN o.needs_check THEN 'uncertain' ELSE o.state END
+                FROM room_outbox o
+               WHERE o.tenant=e.tenant AND o.room=e.room AND o.seq=e.seq
+               ORDER BY o.revision DESC, o.id DESC LIMIT 1) AS delivery
+        FROM room_event e ORDER BY e.seq`);
+    return { rooms, outbox, summary, topics, events };
+  };
+  // W06 (#7): optional expiry fixture, only when a line explicitly carries
+  // {"expire": {"table": "...", "id": "..."}}. It only touches the temporary
+  // isolated database of this sandbox and never runs by default.
+  const expireFixture = async (spec: any) => {
+    const tables: Record<string, string> = {
+      device: "duet_device",
+      invitation: "room_invitation",
+      request: "room_request",
+      room: "room",
+    };
+    assert(spec && typeof spec === "object", "expire 夹具缺少参数");
+    const table = tables[spec.table];
+    assert(table && typeof spec.id === "string" && spec.id, "未知的 expire 夹具目标");
+    const result = await db.pool.query(
+      `UPDATE ${table} SET expires = clock_timestamp() - interval '1 second'
+        WHERE tenant=$1 AND id::text=$2`,
+      [db.tenant, spec.id],
+    );
+    return { table: spec.table, id: spec.id, updated: result.rowCount };
+  };
   reply({ origin });
   for await (const line of input) {
     if (JSON.parse(line).hang)
@@ -284,6 +354,8 @@ try {
       denyDirect: deny,
       reports: wantReports,
       focus: focusOpts,
+      sync: wantSync,
+      expire,
     } = JSON.parse(line);
     if (members) ids = members;
     if (lost) lose = true;
@@ -347,6 +419,8 @@ try {
     if (wantReports === true) extra.report = await reportProbe(focusOpts ?? {});
     if (focusOpts && typeof focusOpts.roomId === "string")
       extra.focus = await focusProbe(focusOpts.roomId);
+    if (wantSync === true) extra.sync = await syncProbe();
+    if (expire) extra.expired = await expireFixture(expire);
     reply({
       ...snapshot,
       screen: [...screen.values()],
