@@ -276,6 +276,9 @@ def v2_rooms(rooms):
 
 
 def reserved(store, tid, client=None):
+    # A thread holding an active or unreconciled work attempt (T06) is excluded everywhere.
+    if store.group_state("work_thread", tid):
+        return True
     binding = store.group_state("desktop", "binding")
     if binding and not binding.get("stop") and binding["tid"] == tid:
         return True

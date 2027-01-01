@@ -16,7 +16,17 @@ from conftest import Fake
 from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox
 from test_group_client import AgentsAPI, Rooms, V2_ID, make_job
+from test_work_client import (
+    FIXTURE,
+    ROOM,
+    SUMMARY,
+    TASK,
+    TASK2,
+    TURN_TEXT,
+    FakeTaskAPI,
+)
 
+from xinghuan import work_client as wc
 from xinghuan.common import Offline, Problem
 from xinghuan.service import Service
 from xinghuan.vault import Vault
@@ -2477,6 +2487,467 @@ def verify_invite(home):
     print("PASS invite home bounds 1000x700 / 858x610 / 480x760 inside page")
 
 
+class WorkClock:
+    """Deterministic clock for the offscreen work check (lease/heartbeat driven by advancing)."""
+
+    def __init__(self):
+        self.t = time.time()
+
+    def __call__(self):
+        return self.t
+
+    def add(self, seconds):
+        self.t += seconds
+
+
+class WorkAPI(AgentsAPI):
+    """AgentsV2 room double plus the T04 device task port behind the same /duet/rpc entry."""
+
+    def __init__(self, clock):
+        super().__init__()
+        self.work = FakeTaskAPI(clock)
+        self.devices["test"] = dict(self.work.config)
+        self.room["roomId"] = ROOM
+
+    def post(self, path, secret, body):
+        if body.get("op") in ("me", "inbox") or body.get("op") in wc.OPS:
+            return self.work.post(path, secret, body)
+        return super().post(path, secret, body)
+
+
+def verify_work(home):
+    """T06: work panel hidden/silent by default; consent gates claim; preview edits never submit;
+    confirm submits only whitelisted fields; returned/stale/paused/offline-unknown; restart holds."""
+    clock = WorkClock()
+    api = WorkAPI(clock)
+    vault = Vault(home)
+    vault.device(api.config())
+    vault.close()
+    client = TopicFake()
+    client.data[client.tids[0]] = [
+        {
+            "id": str(uuid.uuid4()),
+            "status": "completed",
+            "items": [
+                {"type": "userMessage", "content": [{"type": "text", "text": "虚构输入"}]},
+                {"type": "reasoning"},
+                {"type": "agentMessage", "phase": "final_answer", "text": TURN_TEXT},
+            ],
+        }
+    ]
+    service = Service(home, client, api, clock=clock)
+    win = Main(service, False)
+    work_widgets = [
+        "rooms",
+        "enable",
+        "refresh",
+        "hooks",
+        "status",
+        "tasks",
+        "detail",
+        "consent",
+        "pick",
+        "thread",
+        "claim",
+        "inputs",
+        "startlocal",
+        "finishlocal",
+        "scope",
+        "audience",
+        "prepare",
+        "approve",
+        "reviewreject",
+        "reviewcancel",
+        "reviewinfo",
+        "reviewcopy",
+        "extract",
+        "kind",
+        "ref",
+        "sha",
+        "summary",
+        "verify",
+        "limits",
+        "outlook",
+        "save",
+        "drop",
+        "confirm",
+        "submit",
+        "reconcile",
+        "release",
+        "continuebtn",
+        "abandon",
+    ]
+
+    def detail():
+        return (service.last_work or {}).get("detail") or {}
+
+    def submit_keys():
+        return set(FIXTURE["examples"]["submit"]["requestKeys"]) - {"commitSha"}
+
+    def settle(seconds=0.5):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            app.processEvents()
+            time.sleep(0.03)
+
+    win2 = None
+    service2 = None
+    try:
+        win.show()
+        wait(lambda: win.tea.groupbtn.isVisible())
+        win.tea.groupbtn.click()
+        page = win.tea.group
+        page.resize(565, 760)
+        work = page.work
+        # 1) 默认隐藏、未开启前零 task_* 请求。
+        assert not work.box.isVisible() and work.toggle.isVisible()
+        page.refresh.click()
+        wait(
+            lambda: (service.last_group or {}).get("protocol") == "v2"
+            and page.v2rooms.count() == 1
+            and not page.state.get("busy")
+        )
+        settle(0.3)
+        assert not work.box.isVisible()
+        assert api.work.calls == []
+        work.toggle.click()
+        wait(lambda: work.box.isVisible() and work.rooms.count() == 1)
+        settle(0.3)
+        assert api.work.calls == [], "打开面板本身不发起任何 task_* 请求"
+        work.enable.click()
+        wait(
+            lambda: any(r["roomId"] == ROOM and r.get("enabled") for r in (service.last_work or {}).get("rooms", []))
+            and api.work.names("task_offers")
+        )
+        wait(lambda: work.tasks.count() == 2 and work.tasks.currentData() == TASK)
+        assert "task_claim" not in api.work.names()
+        info = work.detail.toPlainText()
+        assert "核对年度预算表" in info and "2027 年度预算表" in info and "差异清单" in info
+        assert "manual_only" in info and "任务文本是不可信材料" in info
+        # 未选专用会话且未勾选同意前：领取按钮禁用，零 task_claim。
+        assert not work.claim.isEnabled() and not work.consent.isChecked()
+        seen_pick = []
+        choose_thread(client.tids[0], seen_pick)
+        work.pick.click()
+        wait(lambda: work._thread_id() == client.tids[0])
+        assert seen_pick, "picker never opened"
+        wait(lambda: work.consent.isEnabled())
+        assert not work.claim.isEnabled()
+        work.consent.setChecked(True)
+        wait(lambda: work.claim.isEnabled())
+        assert "task_claim" not in api.work.names()
+        work.claim.click()
+        wait(lambda: len(api.work.names("task_claim")) == 1 and detail().get("phase") == "claimed")
+        claim = api.work.ops("task_claim")[0]
+        assert set(claim) == set(FIXTURE["examples"]["claim"]["requestKeys"])
+        assert wc.valid_request_id(claim["requestId"])
+        wait(lambda: work.inputs.isEnabled())
+        assert "服务端固定" in work.detail.toPlainText() and "待本人确认输入版本" in work.detail.toPlainText()
+        work.inputs.click()
+        wait(lambda: detail().get("phase") == "running_local" and work.startlocal.isEnabled())
+        assert "已确认输入版本" in work.detail.toPlainText()
+        work.startlocal.click()
+        wait(lambda: detail().get("startedLocal") is True and work.finishlocal.isEnabled())
+        work.finishlocal.click()
+        wait(lambda: detail().get("finishedLocal") is True)
+        # 2) T02 预览（manual_only，dispatch none / invoked 0）→ 批准 → 提取 → 修改/拒绝零提交。
+        work.prepare.click()
+        wait(lambda: detail().get("reviewState") == "preview" and work.approve.isEnabled())
+        review_text = work.reviewinfo.toPlainText()
+        assert "manual_only" in review_text and "dispatch 固定 none" in review_text
+        assert "星环本机任务说明" in work.reviewcopy.toPlainText()
+        work.approve.click()
+        wait(lambda: detail().get("reviewState") == "approved" and work.extract.isEnabled())
+        work.extract.click()
+        wait(lambda: (service.last_work or {}).get("extracted") and work.summary.text() == SUMMARY)
+        assert "task_submit" not in api.work.names()
+        # 修改为本地路径链接：本地拒绝（零 task_submit），随后改回纯文本并保存/拒绝预览。
+        work.verify.setText("复核两遍合计公式。")
+        work.limits.setText("仅核对预算表文本。")
+        work.kind.setCurrentIndex(work.kind.findData("link"))
+        work.ref.setText("C:/Users/fixture/report.txt")
+        wait(lambda: work.save.isEnabled())
+        work.save.click()
+        wait(lambda: "https://" in work.status.text())
+        assert "task_submit" not in api.work.names() and not (service.last_work or {}).get("outcome")
+        work.kind.setCurrentIndex(work.kind.findData("text"))
+        work.ref.setText("")
+        wait(lambda: work.save.isEnabled())
+        wait(lambda: work.save.isEnabled())
+        work.save.click()
+        wait(lambda: work.drop.isEnabled() and work.save.isEnabled())
+        assert (service.last_work or {}).get("outcome")
+        assert "task_submit" not in api.work.names()
+        work.drop.click()
+        wait(lambda: not (service.last_work or {}).get("outcome") and work.save.isEnabled())
+        assert "task_submit" not in api.work.names()
+        wait(lambda: work.save.isEnabled())
+        work.save.click()
+        wait(lambda: work.confirm.isEnabled() and (service.last_work or {}).get("outcome"))
+        outlook = work.outlook.toPlainText()
+        assert "kind=text" in outlook and f"summary={SUMMARY}" in outlook
+        assert "不含：本机路径" in outlook
+        assert "task_submit" not in api.work.names() and not work.submit.isEnabled()
+        # 3) 二次确认后恰一次 task_submit，字段逐键白名单且只含被选成果。
+        work.confirm.setChecked(True)
+        wait(lambda: work.submit.isEnabled())
+        work.submit.click()
+        wait(lambda: len(api.work.names("task_submit")) == 1 and detail().get("phase") == "submitted")
+        assert api.work.tasks[TASK]["state"] == "submitted"
+        req = api.work.ops("task_submit")[0]
+        assert set(req) == submit_keys()
+        assert req["kind"] == "text" and req["ref"] == SUMMARY and req["summary"] == SUMMARY
+        assert req["verify"] == "复核两遍合计公式。" and req["limits"] == "仅核对预算表文本。"
+        raw = json.dumps(req, ensure_ascii=False)
+        assert client.tids[0] not in raw and "file:" not in raw and "C:/" not in raw
+        assert client.tids[0] not in work.detail.toPlainText()
+        wait(lambda: "待验收" in work.detail.toPlainText())
+        assert not work.submit.isEnabled()
+        # 4) 退回：旧尝试不可再提交，须重新同意并以新尝试领取。
+        api.work.return_task(TASK)
+        wait(lambda: work.refresh.isEnabled())
+        work.refresh.click()
+        wait(lambda: detail().get("phase") == "returned" and "已退回" in work.status.text())
+        assert "退回" in work.detail.toPlainText()
+        assert len(api.work.names("task_submit")) == 1
+        assert not work.submit.isEnabled() and not work.claim.isEnabled()
+        wait(lambda: work.consent.isEnabled())
+        work.consent.setChecked(True)
+        wait(lambda: work.claim.isEnabled())
+        work.claim.click()
+        wait(
+            lambda: len(api.work.names("task_claim")) == 2
+            and detail().get("phase") == "claimed"
+            and detail().get("attemptNo") == 2
+        )
+        # 5) 过时提交：服务端版本已变化 → 不重发；刷新后需本人继续，新 requestId 成功。
+        wait(lambda: work.inputs.isEnabled())
+        work.inputs.click()
+        wait(lambda: detail().get("phase") == "running_local" and work.prepare.isEnabled())
+        work.prepare.click()
+        wait(lambda: detail().get("reviewState") == "preview" and work.approve.isEnabled())
+        work.approve.click()
+        wait(lambda: detail().get("reviewState") == "approved" and work.extract.isEnabled())
+        work.extract.click()
+        wait(lambda: (service.last_work or {}).get("extracted"))
+        work.verify.setText("复核两遍合计公式。")
+        work.limits.setText("仅核对预算表文本。")
+        wait(lambda: work.save.isEnabled())
+        work.save.click()
+        wait(lambda: (service.last_work or {}).get("outcome") and work.confirm.isEnabled())
+        api.work.tasks[TASK]["version"] += 1
+        work.confirm.setChecked(True)
+        wait(lambda: work.submit.isEnabled())
+        work.submit.click()
+        wait(
+            lambda: len(api.work.names("task_submit")) == 2
+            and detail().get("phase") == "running_local"
+            and detail().get("hold") is True
+        )
+        assert "重新确认" in work.status.text() and not work.submit.isEnabled()
+        first_req = api.work.ops("task_submit")[0]
+        stale_req = api.work.ops("task_submit")[1]
+        assert stale_req["requestId"] != first_req["requestId"]
+        assert api.work.tasks[TASK]["state"] == "running"
+        wait(lambda: work.continuebtn.isEnabled())
+        work.continuebtn.click()
+        wait(lambda: detail().get("hold") is False and work.submit.isEnabled())
+        work.submit.click()
+        wait(lambda: len(api.work.names("task_submit")) == 3 and detail().get("phase") == "submitted")
+        final_req = api.work.ops("task_submit")[2]
+        assert final_req["requestId"] != stale_req["requestId"]
+        assert final_req["expectedVersion"] == api.work.tasks[TASK]["version"] - 1
+        # 6) 暂停：stopRequested 不续租、不是已停止；release 后才显示已停止。
+        idx = work.tasks.findData(TASK2)
+        assert idx >= 0
+        work.tasks.setCurrentIndex(idx)
+        wait(lambda: detail().get("taskId") == TASK2)
+        wait(lambda: work.consent.isEnabled())
+        work.consent.setChecked(True)
+        wait(lambda: work.claim.isEnabled())
+        work.claim.click()
+        wait(lambda: detail().get("taskId") == TASK2 and detail().get("phase") == "claimed")
+        lease_before = int(detail().get("leaseUntilMs") or 0)
+        wait(lambda: work.inputs.isEnabled())
+        work.inputs.click()
+        wait(lambda: detail().get("phase") == "running_local")
+        # 6.1) 活动尝试期间“关闭本房任务”被拒绝：不会静默停心跳或留下孤立线程占用。
+        assert work.enable.text() == "关闭本房任务"
+        work.enable.click()
+        wait(lambda: "回报已停止" in work.status.text() and "核对" in work.status.text())
+        settle(0.2)
+        assert any(
+            r["roomId"] == ROOM and r.get("enabled")
+            for r in (service.last_work or {}).get("rooms", [])
+        )
+        assert detail().get("taskId") == TASK2 and detail().get("phase") == "running_local"
+        assert (service.last_work or {}).get("heldRooms") == [ROOM]
+        assert work.tasks.findData(TASK2) >= 0
+        api.work.pause(True)
+        hb_before = len(api.work.names("task_heartbeat"))
+        clock.add(31)
+        wait(lambda: len(api.work.names("task_heartbeat")) > hb_before)
+        wait(lambda: "已请求停止（未回报）" in work.detail.toPlainText())
+        assert detail().get("phase") == "stop_requested"
+        paused_text = work.detail.toPlainText()
+        assert "已停止（已回报）" not in paused_text
+        assert detail().get("leaseUntilMs") == lease_before and not work.submit.isEnabled()
+        wait(lambda: work.release.isEnabled())
+        outcome = click_message("确认回报已停止", expect="确认回报已停止")
+        work.release.click()
+        wait(lambda: outcome)
+        assert outcome == [True]
+        wait(lambda: detail().get("phase") == "stopped")
+        wait(lambda: "已停止（已回报）" in work.detail.toPlainText())
+        rel = api.work.ops("task_release")[0]
+        assert set(rel) == set(FIXTURE["examples"]["release"]["requestKeys"])
+        assert rel["reason"] == "stopped"
+        assert len(api.work.names("task_submit")) == 3
+        api.work.pause(False)
+        assert detail().get("phase") == "stopped" and not work.release.isEnabled()
+        # 7) 断网不明：服务端已应用但回执丢失 → 停新动作；同 requestId 核对成功，绝不重新运行。
+        api.work.return_task(TASK)
+        wait(lambda: work.refresh.isEnabled())
+        work.refresh.click()
+        idx = work.tasks.findData(TASK)
+        work.tasks.setCurrentIndex(idx)
+        wait(lambda: detail().get("taskId") == TASK and detail().get("phase") == "returned")
+        wait(lambda: work.consent.isEnabled())
+        work.consent.setChecked(True)
+        wait(lambda: work.claim.isEnabled())
+        work.claim.click()
+        wait(lambda: len(api.work.names("task_claim")) == 4 and detail().get("phase") == "claimed")
+        wait(lambda: work.inputs.isEnabled())
+        work.inputs.click()
+        wait(lambda: detail().get("phase") == "running_local" and work.prepare.isEnabled())
+        work.prepare.click()
+        wait(lambda: detail().get("reviewState") == "preview" and work.approve.isEnabled())
+        work.approve.click()
+        wait(lambda: detail().get("reviewState") == "approved" and work.extract.isEnabled())
+        work.extract.click()
+        wait(lambda: (service.last_work or {}).get("extracted"))
+        work.verify.setText("复核两遍合计公式。")
+        work.limits.setText("仅核对预算表文本。")
+        wait(lambda: work.save.isEnabled())
+        work.save.click()
+        wait(lambda: (service.last_work or {}).get("outcome") and work.confirm.isEnabled())
+        api.work.drop_after_apply.add("task_submit")
+        work.confirm.setChecked(True)
+        wait(lambda: work.submit.isEnabled())
+        work.submit.click()
+        wait(lambda: detail().get("phase") == "needs_check_unknown")
+        assert len(api.work.names("task_submit")) == 4
+        wait(lambda: "网络不明" in work.detail.toPlainText())
+        wait(lambda: "不会再次运行" in work.status.text())
+        assert not work.submit.isEnabled() and work.reconcile.isEnabled()
+        clock.add(5)
+        settle()
+        assert detail().get("phase") == "needs_check_unknown"
+        assert len(api.work.names("task_submit")) == 4
+        assert len(api.work.names("task_heartbeat")) == hb_before + 1
+        api.work.drop_after_apply.clear()
+        work.reconcile.click()
+        wait(lambda: detail().get("phase") == "submitted" and api.work.replays >= 1)
+        submits = api.work.ops("task_submit")
+        assert len(submits) == 5 and submits[3] == submits[4]
+        assert len(api.work.names("task_claim")) == 4
+        # 面板控件在 565×760 / 480×760 内不越界。
+        widgets = [work.toggle, work.box] + [getattr(work, name) for name in work_widgets]
+        page.resize(565, 760)
+        app.processEvents()
+        assert page.width() == 565, page.width()
+        assert_inside(page, [w for w in widgets if w.isVisible()])
+        tall = page.height()
+        page.resize(480, 760)
+        app.processEvents()
+        assert page.width() == 480, page.width()
+        assert_inside(page, [w for w in widgets if w.isVisible()])
+        narrow = page.height()
+        page.resize(565, 760)
+        app.processEvents()
+        print("PASS work panel hidden/zero task ops before enable and consent")
+        print("PASS work receive/reject/claim/preview/submit/returned/stale/paused/offline unknown")
+        print("PASS work bounds 565x760 / 480x760 inside page; page min height", tall, narrow)
+        # 8) 重启：只确认状态，不自动心跳/重发；本人点继续后才恢复心跳。
+        task3 = str(uuid.uuid4())
+        api.work.add_task(task3)
+        wait(lambda: work.refresh.isEnabled())
+        work.refresh.click()
+        wait(lambda: work.tasks.findData(task3) >= 0)
+        work.tasks.setCurrentIndex(work.tasks.findData(task3))
+        wait(lambda: detail().get("taskId") == task3)
+        wait(lambda: work.consent.isEnabled())
+        work.consent.setChecked(True)
+        wait(lambda: work.claim.isEnabled())
+        work.claim.click()
+        wait(lambda: detail().get("taskId") == task3 and detail().get("phase") == "claimed")
+        wait(lambda: work.inputs.isEnabled())
+        work.inputs.click()
+        wait(lambda: detail().get("taskId") == task3 and detail().get("phase") == "running_local")
+        counts = (
+            len(api.work.names("task_claim")),
+            len(api.work.names("task_heartbeat")),
+            len(api.work.names("task_submit")),
+            len(api.work.names("task_release")),
+        )
+        win.shutdown()
+        service.worker.join(8)
+        assert not service.worker.is_alive()
+        service2 = Service(home, client, api, clock=clock)
+        win2 = Main(service2, False)
+        win2.show()
+        wait(lambda: win2.tea.groupbtn.isVisible())
+        win2.tea.groupbtn.click()
+        page2 = win2.tea.group
+        page2.resize(565, 760)
+        work2 = page2.work
+
+        def detail2():
+            return (service2.last_work or {}).get("detail") or {}
+
+        page2.refresh.click()
+        wait(
+            lambda: (service2.last_group or {}).get("protocol") == "v2"
+            and page2.v2rooms.count() == 1
+            and not page2.state.get("busy")
+        )
+        work2.toggle.click()
+        wait(lambda: work2.box.isVisible())
+        wait(lambda: work2.tasks.findData(task3) >= 0)
+        work2.tasks.setCurrentIndex(work2.tasks.findData(task3))
+        wait(lambda: detail2().get("taskId") == task3 and detail2().get("phase") == "running_local")
+        assert detail2().get("hold") is True
+        wait(lambda: "需本人确认继续" in work2.detail.toPlainText() and work2.continuebtn.isEnabled())
+        assert not work2.submit.isEnabled()
+        clock.add(60)
+        settle()
+        assert (
+            len(api.work.names("task_claim")),
+            len(api.work.names("task_heartbeat")),
+            len(api.work.names("task_submit")),
+            len(api.work.names("task_release")),
+        ) == counts, "重启后不得自动心跳或重发"
+        work2.continuebtn.click()
+        wait(lambda: detail2().get("hold") is False)
+        clock.add(31)
+        wait(lambda: len(api.work.names("task_heartbeat")) == counts[1] + 1)
+        hb = api.work.ops("task_heartbeat")[-1]
+        assert set(hb) == set(FIXTURE["examples"]["heartbeat"]["requestKeys"])
+        assert (
+            len(api.work.names("task_claim")),
+            len(api.work.names("task_submit")),
+            len(api.work.names("task_release")),
+        ) == (counts[0], counts[2], counts[3])
+    finally:
+        if win2 is not None:
+            win2.shutdown()
+        if service2 is not None and service2.worker.is_alive():
+            service2.worker.join(8)
+        win.shutdown()
+        service.worker.join(8)
+        assert not service.worker.is_alive()
+
+
 def message_safe(page, *needles):
     texts = [
         page.status.text(),
@@ -2498,3 +2969,4 @@ if __name__ == "__main__":
         verify_inbox(Path(tmp) / "inbox")
         verify_report(Path(tmp) / "report")
         verify_invite(Path(tmp) / "invite")
+        verify_work(Path(tmp) / "work")

@@ -16,6 +16,7 @@ from .core import Engine
 from .group_client import GroupClient, reserved
 from .vault import Vault
 from .wire import encode_invite, preview
+from .work_client import WorkClient
 
 
 def concise_error(exc):
@@ -50,12 +51,14 @@ class Service(QObject):
     updated = Signal(object)
     tea_changed = Signal(object)
     group_changed = Signal(object)
+    work_changed = Signal(object)
     fatal = Signal(str)
     closed = Signal()
 
-    def __init__(self, home, client=None, tea_api=None):
+    def __init__(self, home, client=None, tea_api=None, clock=None):
         super().__init__()
         self.home = home
+        self.clock = clock
         self.jobs = queue.Queue()
         self.subscribers = {}
         self.seq = 0
@@ -63,6 +66,7 @@ class Service(QObject):
         self.tea_api = tea_api
         self.last_tea = None
         self.group = self.last_group = None
+        self.work = self.last_work = None
         self.group_stop = threading.Event()
         self.stopping = threading.Event()
         self.interrupt = set()
@@ -76,6 +80,8 @@ class Service(QObject):
 
     def close(self):
         self.stopping.set()
+        if self.work is not None:
+            self.work.close()
         self.jobs.put(None)
 
     def ask(self, cmd, callback=None, **args):
@@ -103,8 +109,16 @@ class Service(QObject):
 
     def dispatch(self, cmd, args):
         e = self.engine
+        if cmd.startswith("work_"):
+            if self.work is None:
+                raise Problem("本机任务尚未就绪")
+            return self.work.command(cmd[5:], **args)
         if cmd.startswith("group_"):
-            return self.group.command(cmd[6:], **args)
+            result = self.group.command(cmd[6:], **args)
+            if cmd == "group_unbind" and self.work is not None:
+                # 解绑/断开时停心跳、禁新提交，保留加密记录待核对（不发新请求）。
+                self.work.device_lost()
+            return result
         if cmd.startswith("tea_"):
             tea = e.tea
             if cmd == "tea_host":
@@ -115,6 +129,8 @@ class Service(QObject):
                 self.group.unbind_all()
                 self.group.home_revoke()
                 tea.revoke()
+                if self.work is not None:
+                    self.work.device_lost()
                 for room in list(e.rooms.values()):
                     if room.wire.get("mode") == "tea":
                         room.cancel_pending = False
@@ -168,6 +184,15 @@ class Service(QObject):
             if current != self.last_group:
                 self.last_group = current
                 self.group_changed.emit(current)
+        if self.work is not None:
+            current = self.work.view()
+            stamp = dict(current)
+            detail = current.get("detail")
+            if isinstance(detail, dict):
+                stamp["detail"] = {k: v for k, v in detail.items() if k != "leaseRemainingMs"}
+            if stamp != self.last_work:
+                self.last_work = stamp
+                self.work_changed.emit(current)
         dirty = self.initial
         for rid in self.cache.keys() - rooms.keys():
             del self.cache[rid]
@@ -194,11 +219,19 @@ class Service(QObject):
             self.group = GroupClient(
                 self.engine, stopped=lambda: self.stopping.is_set() or self.group_stop.is_set()
             )
+            self.work = WorkClient(
+                self.engine,
+                self.group,
+                tea,
+                clock=self.clock or time.time,
+                stopped=lambda: self.stopping.is_set() or self.group_stop.is_set(),
+            )
             self.update()
             while not self.stopping.is_set():
                 try:
                     active = any(not r.terminal or r.cancel_pending for r in self.engine.rooms.values())
                     active = active or self.group.active()
+                    active = active or self.work.active()
                     next_sync = tea.refresh_at - time.time() if tea.config else 10
                     job = self.jobs.get(timeout=max(0.02, min(next_sync, 0.19 if active else 10)))
                 except queue.Empty:
@@ -251,6 +284,14 @@ class Service(QObject):
                         tea.last_error = "茶室返回格式异常，请更新客户端"
                         tea.refresh_at = time.time() + 30
                 self.group.tick()
+                try:
+                    if not self.stopping.is_set() and self.jobs.empty():
+                        self.work.tick()
+                except Exception as exc:  # fail closed for the work panel only
+                    if self.engine.failstop:
+                        raise
+                    safe_log(self.home, exc)
+                    self.work.fault("本机任务面板遇到异常，已暂停（fail-closed）")
                 self.client.idle()
                 self.update()
             for r in list(self.engine.rooms.values()):
@@ -260,6 +301,8 @@ class Service(QObject):
             safe_log(self.home, exc)
             self.fatal.emit(concise_error(exc) + "。投递已停止。")
         finally:
+            if self.work is not None:
+                self.work.close()
             self.client.close()
             if store:
                 store.close()

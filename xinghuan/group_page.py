@@ -370,6 +370,12 @@ class GroupPage(QDialog):
         layout.addWidget(self.reportbox)
         self.reporttoggle.setVisible(False)
         self.reportbox.setVisible(False)
+        from .work_page import WorkPanel
+
+        self.work = WorkPanel(self, service)
+        layout.addWidget(self.work)
+        service.work_changed.connect(self.work.render)
+        self.work.render(service.last_work or {})
         self.status = label("", 14, GRAY, 500, True)
         self.events = QPlainTextEdit()
         self.events.setReadOnly(True)
@@ -936,6 +942,7 @@ class GroupPage(QDialog):
         self.topicstate.setText(self._topic_text(state))
 
     def render_v2(self, state):
+        self.work.apply_group(state)
         items = state.get("agents", [])
         rows = state.get("rooms", [])
         busy = state.get("busy", False)
@@ -2089,6 +2096,7 @@ class GroupPage(QDialog):
 
     def render(self, state):
         self.state = state
+        self.work.apply_group(state)
         if state.get("protocol") == "v2":
             self.render_v2(state)
             return
