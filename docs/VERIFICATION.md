@@ -281,3 +281,167 @@ python -m pytest
   - 面板适配 480×760：同意勾选框文案缩短为「已核对本任务，同意领取（每任务单独同意，任务变化即失效）」；范围/对象下拉设最小宽度并将内容策略改为 `AdjustToMinimumContentsLengthWithIcon`，使面板最小宽由 556 降到 ≤480，不改变命令语义与字段（离屏实证 565×760/480×760 不越界）。
   - 计划未决项按默认口径处理并在交付披露：`tea.py` 404 业务码丢失不修（另开单待办）；T04 跨仓 e2e 验收源升级默认不做；`verified_sandbox` 本机不可得（仅合成证据）；`check_group_ui.py` 的 `PASS` 行数 28→31 仅为文本计数（仓内无运行断言）。
 - 单内回退：先停新领取/提交，确认并回报（或等待 ≤120s 过期）所有活动工作租约、核对已运行外部操作；然后删除 `xinghuan/work_client.py`、`xinghuan/work_page.py`、`tests/test_work_client.py`、`tests/fixtures/work-dispatch.json` 与本节，还原 `xinghuan/service.py`、`xinghuan/group_page.py`、`xinghuan/group_client.py`（`reserved()` 的 `work_thread` 检查）、`tools/check_group_ui.py`（`verify_work` 与末尾调用）及 `docs/WORK-MODE.md` 第 10 节即可；无数据库迁移、无 Halo 改动、无依赖/配置变更，遗留 `work_*` 密封记录无害（代码不回读）。回退后讨论/汇报/群聊回归应回到基线 740 passed、28 行 `PASS`。
+
+## v0.6 本机有限次自动接力（D02）离线验证
+
+2027-01-02。范围声明：本节只证明**本机离线、纯逻辑、Fake 适配器/假时钟/合成证据、录制式 Fake 端口**
+上的 D02 本机有限次自动接力（Issue #36）可重复通过；不构成试点放行，不等于真实 Halo D01 跨仓联调、
+真实受限适配器/真实 Codex 执行、真实飞书/生产网络或真机 `verified_sandbox` 验证，现场项全部未测
+（保持开放）。本单新增 `xinghuan/relay_runner.py`、`tests/test_relay_runner.py`、
+`tests/fixtures/relay-runner.json`；仅在文末追加 `docs/WORK-MODE.md` 第 11 节与本节；不改
+`xinghuan/work_client.py`、`work_review.py`、`group_report.py`、`vault.py`、`group_client.py`、
+`group_page.py`、`service.py`、`work_page.py`、`common.py`、`main.py`、`tools/check_group_ui.py`、
+既有 `tools/check_*.py` 与 `tests/**` 既有文件、`requirements-build.txt`、`pyproject.toml`、Halo 任何
+文件（含只读验收源 `D:/Documents/halo-worktrees/halo-acceptance`）；不新增真实依赖、不连接真实飞书/
+生产 Halo/真实 Codex CLI。
+
+- 版本与基线：Agent-chat `main` 基线 `a286cdcd54feb6fd8f30287994c7cdf87905194a` + 本单（Issue #36）
+  未提交工作区改动；实施在独立 worktree `D:/Documents/agent-chat-worktrees/issue-36`（分支 `issue/36`，
+  未提交、未推送），HEAD 仍为基线 `a286cdc`；主检出 `D:/Documents/agent-chat` 与 Halo 目录均未改动。
+  计划评论 8290528915（`PLAN_GENERATION_ID d02-036-20270101T202117Z`）。前置合同只读对照：D01（Halo
+  main `19a44ff`，`docs/room-relay.md`、`packages/domain/room-relay.ts`）、T06（`work_client.py`）、
+  T02（`work_review.py`）、C03（`group_report.py`）。
+- 环境：Windows 11 + Git Bash；`py -3.12`（Python 3.12.10）；`export PYTHONUTF8=1`；临时文件只落
+  `C:/Users/wanba/AppData/Local/Temp`；pytest 带 `--basetemp=C:/Users/wanba/AppData/Local/Temp/pytest-36*`；
+  跨仓脚本设 `TEAHOUSE_SOURCE=D:/Documents/halo-worktrees/halo-acceptance` 且 `TEMP/TMP/TMPDIR` 指向
+  C 盘；全部命令串行执行（沙箱/PG 一次只跑一个）。
+- 命令、真实退出码与计数（均在 issue/36 worktree 内串行执行）：
+  - `py -3.12 -m pytest tests/test_relay_runner.py tests/test_work_review.py tests/test_work_client.py tests/test_group_report.py --basetemp=C:/Users/wanba/AppData/Local/Temp/pytest-36-targeted -q`：
+    退出 **0**，**710 passed**（collect-only：`test_relay_runner.py: 121` + `test_work_review.py: 231` +
+    `test_work_client.py: 316` + `test_group_report.py: 42`；既有 589 项零减少/零跳过）。
+  - `py -3.12 -m pytest tests --collect-only -q --basetemp=C:/Users/wanba/AppData/Local/Temp/pytest-36-collectall`：
+    退出 **0**，合计 **1177**（基线 1056 + 新增 121）。
+  - `py -3.12 -m pytest tests -q --basetemp=C:/Users/wanba/AppData/Local/Temp/pytest-36`：退出 **0**
+    （1177 个点、0 F/E/s；`pyproject.toml` 的 `-q` 叠加致 summary 行不打印，以退出 0 + collect-only 1177
+    为准）。
+  - `py -3.12 main.py --check`（默认环境）：退出 **15**（本机既有环境基线：codex 为 npm shim，T02 实测
+    结论 `manual_only`；不计通过，与改动前一致）。
+  - `QT_QPA_PLATFORM=offscreen py -3.12 tools/check_group_ui.py`：退出 **0**，**31 行 `PASS`** 逐字不变
+    （本单无界面改动，仅回归）。
+  - `py -3.12 tools/check_collaboration.py`（`TEAHOUSE_SOURCE=...`，串行两遍）：两遍均退出 **0**，8 组 × 2 遍；
+    两遍末行汇总逐字一致（普通聊天/进度 0 次，单问 1，双人独立 2，人工提案→AI 点评 1，两人两轮 4，
+    补充/打断/暂停恢复 6，断线 2，撤权 0，回执不明 0；临时库与进程已回收）。
+  - `py -3.12 tools/check_group.py`（同环境，串行）：退出 **0**；一期群消息 29 条、确认回答 7 条、剩余
+    任务 0；agentsV2 群消息 13 条；与基线一致。
+  - `py -3.12 tools/check_group_reports.py`（同环境，串行）：退出 **0**，总例数 **44**（分组
+    S1:12,S2:6,S3A:5,S3B:2,S3C:2,S3D:3,S4:4,S5:10；守卫自测 5/5、真实负路径 5/5、文档配对行=5，全部通过；
+    与基线一致）。
+  - `py -3.12 tools/check_group_w06.py`（同环境，串行）：退出 **0**，总例数 **52**（分组
+    S1:6,S2:11,S3:6,S4:10,S5:8,S6:11；守卫自测 7/7（样本 12）、每例守卫检查 50 次违规 0、文档变异自测
+    4/4；与基线一致）。
+  - `py -3.12 -m ruff check xinghuan/relay_runner.py tests/test_relay_runner.py`：退出 **0**，
+    `All checks passed!`；`py -3.12 -m ruff check xinghuan tests`：退出 **1**，仍为既有 **24** 条基线
+    （`tests/test_group_client.py` 6、`tests/test_group_inbox.py` 8、`xinghuan/group_client.py` 5、
+    `xinghuan/group_inbox.py` 5），无新增且未顺手修既有。
+  - 变更文件与行数（工作区相对基线，未提交）：新增 `xinghuan/relay_runner.py`（3083 行）、
+    `tests/test_relay_runner.py`（2351 行，54 个测试函数 → 121 个参数化用例）、
+    `tests/fixtures/relay-runner.json`（490 行）；文末追加 `docs/WORK-MODE.md` 第 11 节与本节。
+- 覆盖与实际断言（详见 `tests/test_relay_runner.py`、`tests/fixtures/relay-runner.json`、
+  `docs/WORK-MODE.md` 第 11 节）：
+  - 协议对齐 D01：fixture 11 条有效请求覆盖 5 个 op，经 `check_relay_envelope` 通过且与 `propose_request/
+    confirm_request/result_request/control_request/get_request` 构造结果逐键相等；27 条非法请求（缺
+    `agentsV2`/`collabV1` 字面量、未知键、坏 `requestId`/`expectedVersion`/`limit`/`people`/`participants`/
+    `steps`、`consent:false`、未知 `outcome`、短 SHA `artifactId`、`control cancel`、`get` 多余键等）全部
+    被拒；结果码闭集/HTTP 映射、阶段与 `summaryPhase/terminalBasis` 13 例矩阵、`RelayView` 21 必填 +
+    4 可选 = 25 键白名单与缺键/多键/非小写 UUID/阻塞字段不一致/轮次不递增/`outcome` 缺 `closedAtMs`/
+    不合规 `evidenceEventIds` 等拒绝；`parse_relay_response` 严格性（`get` 恰含 `relay` 或 `relays` 之一、
+    未知键/坏码/拒绝码 `denied` 拒绝）。
+  - 核实层能力表：基线 `verify_scope` 三步中仅当前轮次对应步骤 `retest` 为 `verified_sandbox`，`check`
+    （`phase_mismatch`）与 `fix`（`identity_mismatch`+`phase_mismatch`）为 `manual_only`；`NEG_CASES`
+    32 个参数化负例逐项证明本人/角色/设备/线程/目录（越界、相等根、混合分隔符、UNC/`..`）/工具（通配/
+    未知/空/步骤缺失/非子集）/可交付材料（未列/空/路径样）/版本（未批准）/阶段（paused/blocked/stopped/
+    limit_reached）/期限/参与方确认/适配器（缺失、未验证）/撤销/权限/能力缺失或篡改 任一不满足即降级
+    `manual_only` 并带对应原因码；`local` 缺键/错类型与 `capability` 缺形状、伪造 `verified_sandbox`
+    均 fail-closed；`manual_entry` 为纯函数：`dispatch:"none"`、`invoked:0`、证据 `manual_only`（
+    `provesAutomaticExecution=false`）、4 条清单、敏感路径/凭据/聊天哨兵不出现在 `copyText`、非本人角色
+    步骤与未知步骤拒绝；`manual_only` runner 路径适配器调用恒 0、端口 0 写、`submit_work` 被拒。
+  - 领取与动作键：`on_claimed` 在 Vault 事务内落盘 `attemptId/attemptNo/输入版本/actionKey/mode/reasons/
+    externalState/events`，`actionKey=action_key_for(ROOM, RELAY, 3, "retest", "retest", FIX_ART, 2)` 且
+    不含 `attemptId`；同 attempt 重放、同轮新 attempt 均因同 `actionKey` 被拒且步骤数保持 1；错误角色、
+    已关闭轮次步骤（`check`）、空/不含本轮输入 `inputs`、坏 `attemptNo`/缺字段 claim、非当前步骤、未批准
+    版本、验收人设备、已终止阶段均拒绝且零落盘；落盘记录经 XOR codec 断言密文不含 `relay_`/接力/房间/
+    路径/线程/成员明文，且只写 `relay_*` kind/仅 `group_write()` 事务内写、同 `requestId` 异摘要冲突拒绝。
+  - 分派与断电/未知退出（验收 1）：`dispatch` 需 `confirm=True`；请求键集合逐键等于 12 键白名单且 blob 不含
+    线程 ID、成员标识、goal/shell/cmd/command/chat/log；正常完成 → `completed`+`stop_confirmed`+白名单
+    `{summary, artifacts}`+`simulation_only` 证据，再次 `dispatch` 不增调用；未登记/未验证/拒绝占位适配器
+    降级 `manual_only` 且零调用；适配器异常/`unknown`/`failed` → `needs_check`+`externalState=unknown`、
+    不重试、重启 `tick` 后计数仍为 1；坏 turn/含路径 turn → `blocked(outcome_blocked)`+`needs_check` 事件、
+    `externalState=stop_confirmed`、不重试不增调用。断电三断点（`ready→dispatching` 写前崩溃、适配器调用
+    抛 `PowerLoss`、写回前崩溃）均保留 `dispatching` 写前状态，重启后 `needs_check`+`restart_needs_check`
+    且计数不增；`check_external` 仅 `probe` 不启动不增副作用。
+  - 回传与提交（验收 1 的版本不符/迟到回执）：`task_relay_result` 需 `confirm=True`，先写 `relay_ledger
+    (pending)` 再发送（`expectedVersion`=观察版本），`ok`/`replayed` 才记 `done`（`replayed` 原码返回、
+    不重发），`conflict` 记 `refused` 并阻塞不重试；断电后账本 `pending→unknown/interrupted`，重启后
+    拒绝新回传、只允许 `reconcile` 同 `requestId` 同载荷（第二次写入载荷逐键等于第一次）；`Offline`/畸形
+    200 记 `unknown` 且不换号；写请求失联立即止损并记 `unknown`。版本闸门矩阵（旧版本、错 artifact、缺
+    批准、本地当前版本不一致、结果类型不符、轮次不符/已关闭轮、短 SHA）全部在发送前被拒、零写入并阻塞；
+    负控：monkeypatch 去掉 `verify_result_ready` 后同请求成功写出（证明闸门承重）。`submit_work`：未确认/
+    摘要与白名单结论不一致/`file://`/路径链接/短 commit/未知键/缺字段均零调用；正常路径 `task_submit`
+    13 键严格信封且 blob 不含线程/路径/`file:`，写前账本 → `submitted`+`done`；断电后 `pending→unknown`
+    只可 `reconcile` 且步骤转 `submitted`；`offline`/畸形 → `unknown`，明确拒绝（`artifact_invalid`）→
+    `refused` 并阻塞 `result_refused`。重复 `on_claimed` 与重复命令不增适配器调用（负控：monkeypatch
+    `_existing_step` 使重复 claim 放行并在移除写前 `dispatching` 后重启可再次调用适配器，计数由 1 变 2，
+    证明两处守卫承重）。
+  - 止损、交接、公开结论与证据分离（验收 2、验收 3 的协议 fixture 部分）：`paused/stopped/blocked
+    (unauthorized|disconnected|environment_failed|version_mismatch)/limit_reached` 经 `tick` 或只读刷新
+    立即停止并阻止 `consent/control/dispatch/result/submit_work/reconcile` 与新领取（零端口写入、零适配器
+    调用）；失联/`lost`/撤销/权限/任务 `blocked`（revoked|permission_changed|device_disconnected|
+    lease_expired|stopped|其他）与期限到期均停止；`externalState` 三态证明：`not_started`（未调用）、
+    `stop_unconfirmed`（已调用但未确认，提示「可能仍在运行…不自动中止未经确认的其他本机进程」，`stop`
+    从未被调用）、`stop_confirmed`（仅适配器 `probe=="stopped"` 或完成回执后）。`handoff` 仅向
+    `responsibleRole/Uid` 返回 13 键白名单，含精确输入/交付版本、`environmentDigest=sha256(pack(evidence))`、
+    排序 `allowedTools`、3 条期望核对项与期限；摘要/预览经 C03 校验且不含线程/路径/设备/成员/成果标识
+    与敏感哨兵；步骤名称含敏感路径时拒绝生成（fail-closed）。`public_conclusion` 13 例阶段矩阵与 D01
+    `summary.phase/terminalBasis` 逐一相符、`reportSubmitted=false`、不改写摘要、不含任何标识/路径/
+    成员数据（`relayId` 仅作结构化引用字段，正文/预览不含）、与 `handoff` 字段互不混入、全程零端口调用；
+    `manual_only` 与 `verified_sandbox` 证据分别记录。`simulation_only`/`manual_only`/`verified_sandbox`
+    三值字段分离：`manual_only` `provesManualPath=true`、`provesAutomaticExecution=false`；合成
+    `verified_sandbox` `branchVerifiedWithSynthetic=true`、`provesAutomaticExecution=false`；把 manual
+    证据改标 `verified_sandbox` 被 `check_evidence`/`relabel_evidence`/`evidence_summary` 三处拒绝；仅改
+    `evidenceKind` 字段的伪造记录亦被拒。
+  - 写入范围与模块纯净度：一次完整流程（claim→dispatch→submit_work→manual_entry→handoff→
+    public_conclusion）后，Vault 写入 kind ⊆ `{relay_index, relay_room, relay_view, relay_step,
+    relay_ledger}` 且全部以 `relay_` 开头；relay 端口零调用、任务端口仅 `task_submit`；源码不含
+    `room_report_submit/room_report_outbox/room_outbox/feishu/approve_room/task_relay_approve`；
+    AST 断言只导入 `__future__/hashlib/re/time` 与 `common/work_review/work_client/group_report`，无
+    `open/eval/exec/compile/__import__/os/subprocess/socket/urllib/pathlib` 名称，源码不含外部进程/网络/
+    界面库/外部 CLI 字样；默认（无端口、无适配器）runner 零网络零适配器副作用。
+- 验收证据分表登记（三值互不替代，不把 manual 路径写成自动执行通过）：
+
+  | 证据分类 | 本单来源 | 证明了什么 | 不证明什么 |
+  | --- | --- | --- | --- |
+  | 仅模拟 `simulation_only` | Fake 适配器 + 假时钟 + 录制式 Fake 端口 + 合成 fixture（`synthetic=True` 的记录器） | 分支逻辑、闸门、断电/版本/重复 claim/失联等路径按设计工作 | 真实执行、真机能力 |
+  | `manual_only` | 本机 T02 真能力结论（`main.py --check` exit 15）与 `manual_entry`/`manual_only` 路径 | 手动入口零适配器调用、零自动写、零成功回执；不可证明自动执行 | 自动接力可运行 |
+  | `verified_sandbox`（合成证据） | 合成能力证据（仅验证判定与调用分支，`branchVerifiedWithSynthetic=true`、`provesAutomaticExecution=false`） | `verified_sandbox` 判定、调用与证据字段 | 真机隔离执行 |
+  | `verified_sandbox`（真机） | 本机不可得，未产生任何记录 | — | — |
+
+- 未覆盖项：真实 Halo D01 跨仓联调（只读验收源 `halo-acceptance@aa5bfd2` 不含 T04/D01/T05，本单不改
+  验收源；建议 Controller 另以授权步骤把验收源更新到含 T04/T05/D01 的 Halo 提交，留待 D04/T08 真机回环）；
+  真实受限适配器与真实 Codex CLI 执行、真机 `verified_sandbox` 正样本（本机 T02 实测为 `manual_only`）；
+  真实飞书群/机器人/成员目录与生产网络；真实多设备并发抢领、系统休眠/挂起；真实 `task_relay_*` 回执
+  时序、时钟偏差与 `stale_revision`/`blocked_reason` 服务端行为；真实桌面窗口系统（本单无界面改动）。
+- 与计划文字的出入与新发现（均在 WRITE_SCOPE 内，未扩协议、未改既有文件）：
+  - 步骤到轮次的绑定：D01 的 `scope.steps` 只有 `id/label/ownerRole/artifactRef`，未显式绑定轮次。本单
+    采用保守约定「步骤 `id` 与轮次 `kind` 同名（`check`/`fix`/`retest`）且只有当前进行中未关闭轮次对应
+    步骤可为 `verified_sandbox`」，其余步骤标 `phase_mismatch` 转人工；`on_claimed` 同时要求
+    `stepId == 当前轮次 kind`。该约定守住了「复测阶段不得自动执行已关闭首测轮步骤」的越权口子，待在
+    D04/T08 联调确认或由后续合同显式化。
+  - 白名单输出未通过时：记录 `needs_check` 并阻塞接力（`outcome_blocked`），`externalState` 记
+    `stop_confirmed`（适配器已正常返回，进程不再运行）；适配器异常/非零/未知退出则仅记录
+    `needs_check`+`externalState=unknown` 不阻塞整条接力（该步不可再 `dispatch`）。
+  - 被拒写回执一律阻塞：除 `paused/expired/closed/limit_reached/blocked_reason/version_mismatch/
+    acceptance_pending/stale_revision/conflict/invalid_transition` 的显式映射外，其余明确拒绝码（含
+    `task_submit` 的 `artifact_invalid`）统一阻塞为 `result_refused`，交本人核对，不自动重试或改写。
+  - `claim.inputs` 按「非空且包含本轮固定输入 artifactId」校验，空列表按输入版本不符拒绝（更严格于
+    T06 仅透传服务端 `inputs`）。
+  - `submit_work` 在 T06 `validate_outcome_fields` 之上再经 `common.safe_text` 检查四个文本字段，因此
+    `kind:"text"` 的 `ref` 为 `file:///…` 或含本机路径/凭据哨兵也会被本地拒绝（T06 原文校验仅对链接
+    类型拒绝 `file:`）。
+  - 计划未决项按默认口径处理并在此披露：`halo-acceptance@aa5bfd2` 缺 T04/D01/T05，只做离线 Fake 验证；
+    本机无真机 `verified_sandbox` 证据；验收源更新留待 D04/T08。
+- 单内回退：删除新增 `xinghuan/relay_runner.py`、`tests/test_relay_runner.py`、
+  `tests/fixtures/relay-runner.json` 并移除 `docs/WORK-MODE.md` 第 11 节与本节即可；不改任何既有产品
+  模块/测试/工具/Halo/依赖/迁移，遗留 `relay_*` 密封记录无代码回读、无害。回退后定向回归应回到既有
+  `589 passed`、全量 `1056 passed`、离屏 31 行 `PASS`、协作/群组/汇报 44/W06 52 与 `main.py --check`
+  exit 15 不变。现场回退见计划 ROLLBACK（关闭自动命令入口、保留手动核对入口与全部 `relay_*`/`work_*`
+  记录、不中止未经确认的其他本机进程）。
