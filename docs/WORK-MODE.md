@@ -507,3 +507,185 @@ T02 一致（非 `completed`、含工具/命令/审批 item、多条 `userMessag
   （含 `reserved()` 的 `work_thread` 检查）/`tools/check_group_ui.py` 接线与本文件、`docs/
   VERIFICATION.md` 新增节；无数据库迁移、无 Halo 改动、无依赖变更，遗留 `work_*` 密封记录
   无害（代码不回读）。
+
+## 11. D02 本机有限次自动接力（#36）
+
+### 11.1 范围、模块边界与只读合同
+
+- 新增 `xinghuan/relay_runner.py`（纯逻辑执行器：模块只导入 `__future__`、`hashlib`、`re`、`time`
+  与 `.common`/`.work_review`/`.work_client`/`.group_report`；不导入界面/操作系统/子进程/网络/路径库，
+  不读写磁盘与环境变量，不含外部命令行调用）；新增 `tests/test_relay_runner.py` 与
+  `tests/fixtures/relay-runner.json`（全部虚构合成样例）。不修改任何既有产品模块、既有测试、
+  `tools/check_group_ui.py`、Halo、`requirements-build.txt` 与数据库迁移。
+- 只读消费：D01（Halo #163，main `19a44ff`：`docs/room-relay.md`、`packages/domain/room-relay.ts`
+  的五个 `task_relay_*` op 与 `RelayView`）；T06（`xinghuan/work_client.py` 的 `WorkBook` 密封记录、
+  异常分类、`new_request_id`/`request_digest`/`check_envelope`/`submit_request`/`parse_submit`/
+  `validate_outcome_fields`）；T02（`xinghuan/work_review.py` 的 `capabilities`/`prepareReview`/
+  `decide`/`selectOutcome`）；C03（`xinghuan/group_report.py` 的 `build_summary`/`validate_summary`/
+  `render_preview`）；`Vault.group_state/group_drop` 与 `group_write()` 单事务。
+- 分四层：协议层（5 op 严格请求构造/信封自检与严格响应解析、`RelayView` 25 键解析）→ 记录层
+  `RelayBook` → 核实层 `verify_scope`/`manual_entry`/`verify_result_ready` → 执行层 `RelayRunner`
+  （显式命令、单飞、纯同步、零内部定时器，所有时间经注入时钟）。
+- 本机默认适配器为 `RefusingAdapter`（不执行任何动作，只拒绝）；真实受限适配器不属于本单。
+  测试只注入 Fake 适配器（记录 `calls`/`sideEffects`/`probes`/`stop_calls`/`requests`）与 Fake 端口
+  （记录严格信封请求、可按场景注入拒绝/失联/离线/畸形/断电）。
+
+### 11.2 协议层（只读对齐 D01）
+
+- 五个 op：`task_relay_propose`/`task_relay_confirm`/`task_relay_result`/`task_relay_control`/
+  `task_relay_get`；固定 `agentsV2:true`、`collabV1:true`（必须字面量 `true`）；`requestId` 匹配
+  `^[A-Za-z0-9_-]{1,128}$`；`expectedVersion` 为整数（propose 允许 0，其余 ≥1）；`limit∈{1,2}`；
+  键集合逐 op 白名单，任一多余/缺失/错类型/非小写 UUID/文本超长/孤立代理或 NUL 一律本地 `Problem`
+  且不发请求（`check_relay_envelope` 在发送前自检）。
+- 结果码闭集与 HTTP 映射：`ok`/`replayed` 200、`invalid` 400、`denied` 403、`not_found` 404、其余 409；
+  `task_relay_get` 响应必须 `code=="ok"` 且恰含 `relay` 或 `relays` 之一；写响应只接受闭集内的
+  `code/replayed/relayId/relay/affected/field/reason`。
+- `RelayView` 恰 25 键白名单（21 必填 + 4 可选 `blockReason`/`blockedFrom`/`pausedFrom`/`reportId`）：
+  阻塞/暂停字段与阶段一致性、参与方恰四行、`scope.people` 与 `participants` 一致、轮次按序号严格
+  递增、`outcome` 与 `closedAtMs` 成对、`summary.phase/terminalBasis` 与阶段一致（`passed→terminal/result`、
+  `not_reproduced→terminal/not_reproduced`、`limit_reached|stopped→terminal/failed`、`blocked→blocked`、
+  其余 `progress`）。
+- 传输失败分类复用 T06 `work_client.classify`：`Refused` 明确拒绝（不改写、不自动重试）；`Gone` 按
+  未执行并只读核对；`Disconnected` 转失联止损；`Offline`/断连/超时/畸形 200 对写请求记 `unknown`，
+  只保留原 `requestId` 与同载荷，仅允许本人显式 `reconcile`，绝不换新号重发。
+
+### 11.3 记录层 `RelayBook`（新 kind 前缀 `relay_*`）
+
+- 只用既有 `Vault.group_state/group_drop`（DPAPI 密封、`group_write()` 单事务、无新表/无迁移），
+  kind：`relay_index`（房间/接力最小索引）、`relay_room`（步骤与停止记录归属）、`relay_view`（最近严格
+  解析的 `RelayView` 与观察版本）、`relay_step`（步骤尝试：`roomId/relayId/roundNo/kind/stepId/taskId/
+  attemptId/attemptNo/actionKey/inputArtifactId/inputArtifactVersion/expectedVersion/phase/mode/reasons/
+  scopeDigest/adapterRef/externalState/resultDigest/outcome/artifactId/artifactVersion/events≤64 条/
+  createdAtMs/updatedAtMs`）、`relay_ledger`（写前账本 `{op,requestId,payload,digest,state:pending|done|
+  unknown|refused,sentAtMs,settledAtMs,code,outcome}`，op ∈ 4 个 relay 写 op + `task_submit`）。
+- 全部键以 `[site, uid, deviceId, ...]` 隔离；只经 `group_write()` 事务内写入；不保存密钥、真实路径、
+  线程历史、会话正文或日志；同 `requestId` 不同摘要一律拒绝（`conflict`）。测试注入可逆 XOR codec
+  断言落盘非明文且不含 `relay_`/接力/房间/路径/线程明文。
+
+### 11.4 核实层：能力表逐步骤核实（fail-closed）
+
+`verify_scope(relay_view, local, capability)` 逐步骤输出 `{stepId, mode, reasons, manual}`；只有 T02
+`capabilities` 为 `verified_sandbox`（证据 7 键、TTL ≤1 小时、五项强制 `workspace/tools/network/approval/
+stop` 全为真、`reasons==[]`、未撤销、`permission_ok`）且本步以下全部可证、`reasons==[]` 时才给
+`verified_sandbox`，否则一律 `manual_only`：
+
+| 项目 | 可证条件 | 不满足时原因码（节选） |
+| --- | --- | --- |
+| 本人 | 当前进行角色属于本人、`scope.people` 与 `participants` 一致、不代他人确认 | `identity_mismatch` |
+| 当前轮次 | 存在未关闭的最新轮且 `round.kind == phase`，步骤 `id == 当前轮次 kind`（D02 约定 `check`/`fix`/`retest`） | `phase_mismatch` |
+| 设备 | 本角色在 `scope.devices` 登记的 `deviceId` 严格等于本机 | `device_unproven` |
+| 线程 | 已绑定专用线程 `tid`，未被其他 `work_thread` 或讨论占用 | `thread_unproven`/`thread_busy` |
+| 受限目录 | `projectRoot` 严格位于 `allowedRoot` 内（同根、逐段前缀、拒 `..`/UNC/混合分隔符/相等根） | `path_outside` |
+| 版本 | 输入与轮次输入均为 T03 已批准 `artifactId+完整 artifactVersion`，与本轮/依赖 pin 一致 | `version_mismatch` |
+| 允许工具 | 工具闭集 `read/write/test`、步骤所需工具 ⊆ `allowedTools` 且非空 | `tools_unproven` |
+| 最大次数 | `limit∈{1,2}`、`attempt ≤ limit` | `limit_unproven`/`limit_reached` |
+| 期限 | `now_ms < scope.deadlineMs` 且证据新鲜 | `deadline_passed` |
+| 可交付材料 | 步骤有 `artifactRef` 且 ⊆ `deliverables`（受限命名，拒绝路径/凭据形态） | `deliverable_unproven` |
+| 参与方确认 | 四个参与方均 `state=="confirmed"`、`consent==true`、带 `scopeDigest` | `parties_unproven` |
+| 适配器 | 本人角色有经登记的 `verified` 适配器（`RelayRunner._step_verdict` 再核对注入实现，缺失/未验证/拒绝占位即降级） | `adapter_unproven` |
+| 阶段/权限 | 未暂停/阻塞/终止/撤销/无权限 | `phase_paused`/`phase_blocked`/`phase_stopped`/`revoked`/`permission_denied` |
+| 能力证据 | T02 `capabilities` 15 项检查 + 形状校验 | `capability_unproven` 及 T02 原因码 |
+
+- 原因码为闭集（`STEP_REASONS`，T02 既有原因码原样并入）；`local` 上下文与 `capability` 做严格形状校验，
+  缺键/错类型直接 `Problem`（不降级猜测）。
+- `manual_only` 只提供手动接收与提交入口：`manual_entry` 为纯函数（签名不含任何端口/适配器），输出
+  `{stepId, roundNo, mode:"manual_only", manual:true, dispatch:"none", invoked:0, copyText, limits,
+  checklist(4 条), evidenceKind:"manual_only", evidence}`；敏感值（路径/凭据/聊天哨兵等）在 `copyText`
+  中被屏蔽或拒绝；不发任何 `task_relay_confirm/result/control`、不生成成功回执、不写模拟成功状态。
+
+### 11.5 执行层 `RelayRunner` 不变量
+
+- `on_claimed(relay_id, step_id, claim)`：领取返回后、任何适配器调用或 relay 写 op 之前，在
+  `group_write()` 事务内持久化 `attemptId/attemptNo/输入版本/观察版本/状态 ready/模式/原因`；
+  `actionKey = sha256(pack([roomId, relayId, roundNo, kind, stepId, inputArtifactId, inputArtifactVersion]))`，
+  语义稳定、不含易变 `attemptId`/`requestId`；同 `actionKey` 已有任意记录即拒绝（重复 claim / 同轮新
+  attempt 均不再次执行）；错误角色、已关闭轮次、版本/期限/阶段不符、`claim.inputs` 缺失或不含本轮输入
+  一律拒绝且零落盘。
+- `dispatch(relay_id, step_id, confirm=True)`：仅 `verified_sandbox` 且 `record.phase=="ready"`、当前
+  核实仍全绿、观察版本未变、适配器已登记验证时允许；调用前先在事务内把步骤置 `dispatching` 落盘
+  （写前状态）；适配器请求只含 12 个结构化字段（`actionKey/stepId/relayId/roundNo/kind/expectedVersion
+  {artifactId,artifactVersion}/projectRoot/allowedRoot/allowedTools/deadlineMs/timeoutMs/deliverables`），
+  不传 shell 字符串、命令、聊天记录、日志、线程 ID 或其他成员数据。
+- 适配器返回：`state=="completed"` 且经 T02 `prepareReview/decide/selectOutcome` 白名单选定 → 事务内
+  记 `completed` + 选定 `{summary, artifacts}` + `resultDigest`；异常/非零/未知退出 → 仅记 `needs_check`
+  + `externalState="unknown"`，绝不自动重试；输出未过白名单 → 记 `needs_check`（externalState
+  `stop_confirmed`：进程已返回）并阻塞接力（`outcome_blocked`），绝不重试。
+- 重启与每次 `tick` 先从 Vault 重建：`pending` 账本 → `unknown`/`interrupted`；`dispatching`/`dispatched`
+  步骤 → `needs_check` + `externalState="unknown"` + 事件 `restart_needs_check`。存在 `pending/unknown`
+  账本或 `needs_check` 步骤时禁止一切新动作与写请求；只允许 `check_external`（适配器 `probe(actionKey)`
+  仅查询不启动）与 `reconcile`（同 `requestId` 同载荷显式对账一张账本）。
+- `result(...)`：先只读刷新并严格解析，`verify_result_ready` 核对：轮次等于最新未关闭轮且种类匹配阶段、
+  `outcome` 在允许集（`check`：`passed/not_reproduced/defect_confirmed`；`retest`：`passed/failed`）、
+  `deliveryState=="delivered"`、`deliveredArtifactId+deliveredArtifactVersion` 与回传完整版本一致、
+  输入 pin 一致（retest 需前一修订轮已交付对应输入）、回传对在 T03 已批准列表、本地 `current_artifact`
+  与该完整版本一致；任一不符 → 阻塞（halt blocked `version_mismatch`）且不发送。通过后先写
+  `relay_ledger(pending)` 再发 `task_relay_result(expectedVersion=观察版本)`；`ok/replayed` 记 `done`，
+  其余结果码记 `refused` 并阻塞（不自动重试、不换 outcome）。
+- `submit_work(...)`：仅 `verified_sandbox` 且 `completed` 的步骤可经既有 T06 `submit_request`/`parse_submit`
+  严格信封提交 `task_submit`（键集合逐键白名单）；字段经 `validate_outcome_fields` 并再过 `safe_text`
+  （拒绝本机路径、`file:`、凭据哨兵），摘要须与白名单选定结论一致；写前账本 → 发送 → `done`/`submitted`；
+  明确拒绝记 `refused` 并阻塞（`result_refused`）；离线/畸形记 `unknown`，仅可同 `requestId` 对账。
+- 止损（`tick`/`read_relay`/`control`/写回执）：`paused`、`stopped`、`blocked`（`unauthorized`/
+  `version_mismatch`/`disconnected`/`environment_failed`）、`limit_reached`、期限到期、本地 `revoked`/
+  `permission_ok=false`、失联/`lost`/任务 `blocked`（`revoked|permission_changed|device_disconnected|
+  lease_expired|stopped|其他`）、`control pause/stop` 成功。命中后立即在 Vault 写停止记录并停定时器，
+  阻止 `consent`/`control`/`dispatch`/`result`/`submit_work`/`reconcile`/新领取；`externalState` 如实
+  区分 `not_started`（未开始）、`stop_confirmed`（适配器完成回执或 probe 确认已停止）、`stop_unconfirmed`
+  （已调用但未确认）并提示「外部操作可能仍在运行，需本人核对，不自动中止未经确认的其他本机进程」；
+  不自动重派、不重试、不补发、不释放为可被他人再次领取的成功状态。
+- 命令性边界：所有写请求要求 `confirm=True`（本人显式确认），单飞、纯同步；`consent` 只发
+  `task_relay_confirm`（不自动代签）；不代批 T03 `approve`、不代发合并/部署/信、不提交汇报、不写
+  `room_report_*`/`room_outbox`（测试断言 `RelayRunner` 只写 `relay_*` kind，端口零多余 op）。
+
+### 11.6 交接摘要与 C03 可公开结论（分开返回、均不自动提交）
+
+- `handoff(relay_id)` 只面向 `responsibleRole/responsibleUid` 指向的下一授权角色，字段白名单：
+  `relayId/roundNo/kind/to/input/delivered/steps/reproduce/acceptanceEntry/summary/preview/evidenceKind/
+  evidence`；复现条件含精确输入版本、`environmentDigest`（能力证据 `sha256(pack(evidence))`）、
+  `allowedTools`、3 条期望核对项与 `deadlineMs`；摘要经 C03 `build_summary` + `validate_summary(secrets=
+  接力/话题/成果/线程/路径/设备/成员等)` + `render_preview`；步骤名称若含受限特征或敏感标识则拒绝
+  生成（fail-closed）；摘要文本不含完整 artifactId、路径、线程或成员数据（完整标识只放结构化字段）。
+- `public_conclusion(relay_id)` 按 C03 单独生成：`{relayId, phase, terminalBasis, summary, preview,
+  reportSubmitted:false, evidenceKind, evidence}`；`phase/terminalBasis` 沿用 D01 `summary.phase/
+  terminalBasis` 映射；要点预算 ≤6（含阻塞与统计，超出时省略更早轮次并写明省略数量）；`reportSubmitted`
+  恒为 `false`，不自动 `room_report_submit`、不写 `room_report_*`/`room_outbox`；与交接摘要、本机私有
+  记录分开存放/分开返回值。
+
+### 11.7 验收证据三值（不可互替、不可改标）
+
+| 证据分类 | 何时产生 | `provesAutomaticExecution` | `provesManualPath` | `branchVerifiedWithSynthetic` |
+| --- | --- | --- | --- | --- |
+| `simulation_only` | Fake 适配器/假时钟/合成证据的测试路径（记录器 `synthetic=True`） | `false` | `false` | `false` |
+| `manual_only` | 本机真能力结论为 `manual_only` 的手动入口与公开结论（`synthetic=False` 且能力未验证） | `false` | `true` | `false` |
+| `verified_sandbox`（合成证据） | 合成证据仅验证判定与调用分支 | `false` | `false` | `true` |
+| `verified_sandbox`（真机） | 仅真机隔离验证正样本（本机不可得） | `true` | `false` | `false` |
+
+`evidence_record` 生成固定 6 键（`evidenceKind`/`synthetic`/`provesAutomaticExecution`/`provesManualPath`/
+`branchVerifiedWithSynthetic`/`detail`；区别于 T02 `capabilities` 能力证据的 7 键）；`check_evidence(record, expected_kind)` 严格核对类别与布尔一致性；
+`relabel_evidence` 只允许 `manual_only→manual_only` 的恒等返回，把手动/模拟证据改标为
+`verified_sandbox` 一律拒绝；`evidence_summary` 汇总时不把 manual/simulation 计为自动执行证明。
+第 11 节与 `docs/VERIFICATION.md` 新节分表登记三类证据，不把 manual 路径写成自动执行通过。
+
+### 11.8 验证命令与实测读数（2027-01-02，issue/36 worktree 内串行执行）
+
+见 `docs/VERIFICATION.md`「v0.6 本机有限次自动接力（D02）离线验证」：定向 710 passed、全量 1177 passed、
+`main.py --check` exit 15、离屏界面 31 行 `PASS`、协作两遍/群组/汇报 44 例/W06 52 例均 exit 0、ruff 新文件 0
+且全仓保持 24 条基线。
+
+### 11.9 实现假设、与计划的出入、未覆盖与回退
+
+- 步骤语义约定：`scope.steps` 的 `id` 与轮次 `kind` 同名（`check`/`fix`/`retest`），只有当前进行中
+  未关闭轮次对应的步骤才可能为 `verified_sandbox`，其他同名角色步骤（如复测阶段的 `check` 步）
+  标 `phase_mismatch` 并转 `manual_only`，避免跨轮越权自动执行；`on_claimed` 亦要求 `stepId == 当前
+  轮次 kind`。这是本单在 D01 未显式绑定步骤与轮次的空白处采用的保守约定，需 D04/T08 联调确认。
+- 输出未过白名单时记 `needs_check` 并阻塞接力（`outcome_blocked`，`externalState` 记 `stop_confirmed`
+  因适配器已返回）；全部被拒的写回执（如 `artifact_invalid`、其他未单列拒绝码）统一阻塞为
+  `result_refused`，交本人核对；均不自动重试/改写。
+- `claim.inputs` 要求非空且包含本轮固定输入 `artifactId`，空列表按输入版本不符拒绝。
+- 未覆盖：真实 Halo D01 跨仓联调与真机 `verified_sandbox`（只读验收源 `halo-acceptance@aa5bfd2` 不含
+  T04/D01/T05；本机 T02 实测结论为 `manual_only`，只以合成证据验证判定与调用分支）；真实受限适配器与
+  真实 Codex 执行、真实飞书/生产网络；验收源更新留待 D04/T08。
+- 单内回退：删除新增 `xinghuan/relay_runner.py`、`tests/test_relay_runner.py`、
+  `tests/fixtures/relay-runner.json` 与 `docs/WORK-MODE.md` 第 11 节、`docs/VERIFICATION.md` 新增节即可；
+  不改任何既有产品模块/测试/工具/Halo/依赖/迁移，遗留 `relay_*` 密封记录无代码回读、无害。现场回退见
+  计划 ROLLBACK（关闭自动命令入口、保留手动入口与审计、不中止未经确认的其他本机进程）。

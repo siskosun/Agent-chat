@@ -1,0 +1,490 @@
+{
+  "source": "虚构合成样例。协议合同只读对照 Halo main 19a44ff 的 packages/domain/room-relay.ts、apps/server/room-rpc.ts、docs/room-relay.md 与 tests/fixtures/room-relay.json；全部为虚构标识、虚构文本与虚构路径，不含真实会话、身份、设备、凭据或本机路径。",
+  "ids": {
+    "roomId": "11111111-1111-4111-8111-111111111111",
+    "relayId": "22222222-2222-4222-8222-222222222222",
+    "topicId": "33333333-3333-4333-8333-333333333333",
+    "artifactId": "44444444-4444-4444-8444-444444444444",
+    "fixArtifactId": "55555555-5555-4555-8555-555555555555",
+    "retestArtifactId": "66666666-6666-4666-8666-666666666666",
+    "checkTaskId": "77777777-7777-4777-8777-777777777777",
+    "fixTaskId": "88888888-8888-4888-8888-888888888888",
+    "retestTaskId": "99999999-9999-4999-8999-999999999999",
+    "submitArtifactId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "tid": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+  },
+  "enums": {
+    "phases": ["pending_consent", "check", "fix", "retest", "paused", "blocked", "passed", "not_reproduced", "limit_reached", "stopped"],
+    "roundKinds": ["check", "fix", "retest"],
+    "roundOutcomes": ["passed", "not_reproduced", "defect_confirmed", "failed"],
+    "deliveryStates": ["pending", "delivered", "version_mismatch"],
+    "blockReasons": ["version_mismatch", "environment_failed", "disconnected", "unauthorized"],
+    "codes": {
+      "ok": 200,
+      "replayed": 200,
+      "invalid": 400,
+      "denied": 403,
+      "not_found": 404,
+      "conflict": 409,
+      "stale_revision": 409,
+      "invalid_transition": 409,
+      "confirm_required": 409,
+      "reconfirm_required": 409,
+      "acceptance_pending": 409,
+      "version_mismatch": 409,
+      "blocked_reason": 409,
+      "paused": 409,
+      "limit_reached": 409,
+      "expired": 409,
+      "closed": 409
+    },
+    "limits": {"min": 1, "default": 2, "max": 2}
+  },
+  "validRequests": [
+    {
+      "op": "task_relay_propose",
+      "roomId": "11111111-1111-4111-8111-111111111111",
+      "agentsV2": true,
+      "collabV1": true,
+      "requestId": "relay-propose-1",
+      "expectedVersion": 0,
+      "topicId": "33333333-3333-4333-8333-333333333333",
+      "sourceSeq": 1,
+      "goal": "虚构目标：修复虚构缺陷并复核同一虚构版本。",
+      "acceptance": "虚构验收：同一虚构版本复核通过并附虚构验证记录。",
+      "scope": {
+        "people": [
+          {"role": "proposer", "uid": "dev"},
+          {"role": "tester", "uid": "qa"},
+          {"role": "fixer", "uid": "qa"},
+          {"role": "acceptor", "uid": "ops"}
+        ],
+        "devices": [
+          {"role": "tester", "deviceId": "device-qa-1"},
+          {"role": "fixer", "deviceId": "device-qa-1"},
+          {"role": "acceptor", "deviceId": "device-ops-1"}
+        ],
+        "deadlineMs": 1798790400000,
+        "steps": [
+          {"id": "check", "label": "首测复现", "ownerRole": "tester", "artifactRef": "artifact:relay-sample-check"},
+          {"id": "fix", "label": "修订提交", "ownerRole": "fixer", "artifactRef": "artifact:relay-sample-fix"},
+          {"id": "retest", "label": "复核验证", "ownerRole": "tester", "artifactRef": "artifact:relay-sample-retest"}
+        ]
+      },
+      "participants": {"testerUid": "qa", "fixerUid": "qa", "acceptorUid": "ops"},
+      "inputArtifactId": "44444444-4444-4444-8444-444444444444",
+      "inputArtifactVersion": 1,
+      "limit": 2,
+      "reportId": "01J-relay-report-1"
+    },
+    {
+      "op": "task_relay_confirm",
+      "roomId": "11111111-1111-4111-8111-111111111111",
+      "agentsV2": true,
+      "collabV1": true,
+      "requestId": "relay-confirm-1",
+      "expectedVersion": 1,
+      "relayId": "22222222-2222-4222-8222-222222222222",
+      "consent": true
+    },
+    {
+      "op": "task_relay_result",
+      "roomId": "11111111-1111-4111-8111-111111111111",
+      "agentsV2": true,
+      "collabV1": true,
+      "requestId": "relay-result-1",
+      "expectedVersion": 3,
+      "relayId": "22222222-2222-4222-8222-222222222222",
+      "roundNo": 1,
+      "outcome": "passed",
+      "artifactId": "44444444-4444-4444-8444-444444444444",
+      "artifactVersion": 1,
+      "note": "虚构验证依据：隔离环境重跑虚构核对通过。"
+    },
+    {
+      "op": "task_relay_result",
+      "roomId": "11111111-1111-4111-8111-111111111111",
+      "agentsV2": true,
+      "collabV1": true,
+      "requestId": "relay-result-2",
+      "expectedVersion": 4,
+      "relayId": "22222222-2222-4222-8222-222222222222",
+      "roundNo": 2,
+      "outcome": "failed",
+      "artifactId": "55555555-5555-4555-8555-555555555555",
+      "artifactVersion": 2,
+      "note": "虚构验证依据：同版复核仍未通过。"
+    },
+    {
+      "op": "task_relay_result",
+      "roomId": "11111111-1111-4111-8111-111111111111",
+      "agentsV2": true,
+      "collabV1": true,
+      "requestId": "relay-result-3",
+      "expectedVersion": 3,
+      "relayId": "22222222-2222-4222-8222-222222222222",
+      "roundNo": 1,
+      "outcome": "not_reproduced",
+      "artifactId": "44444444-4444-4444-8444-444444444444",
+      "artifactVersion": 1
+    },
+    {
+      "op": "task_relay_result",
+      "roomId": "11111111-1111-4111-8111-111111111111",
+      "agentsV2": true,
+      "collabV1": true,
+      "requestId": "relay-result-4",
+      "expectedVersion": 3,
+      "relayId": "22222222-2222-4222-8222-222222222222",
+      "roundNo": 1,
+      "outcome": "defect_confirmed",
+      "artifactId": "44444444-4444-4444-8444-444444444444",
+      "artifactVersion": 1
+    },
+    {
+      "op": "task_relay_control",
+      "roomId": "11111111-1111-4111-8111-111111111111",
+      "agentsV2": true,
+      "collabV1": true,
+      "requestId": "relay-control-1",
+      "expectedVersion": 4,
+      "relayId": "22222222-2222-4222-8222-222222222222",
+      "action": "pause"
+    },
+    {
+      "op": "task_relay_control",
+      "roomId": "11111111-1111-4111-8111-111111111111",
+      "agentsV2": true,
+      "collabV1": true,
+      "requestId": "relay-control-2",
+      "expectedVersion": 5,
+      "relayId": "22222222-2222-4222-8222-222222222222",
+      "action": "resume"
+    },
+    {
+      "op": "task_relay_control",
+      "roomId": "11111111-1111-4111-8111-111111111111",
+      "agentsV2": true,
+      "collabV1": true,
+      "requestId": "relay-control-3",
+      "expectedVersion": 6,
+      "relayId": "22222222-2222-4222-8222-222222222222",
+      "action": "stop"
+    },
+    {
+      "op": "task_relay_get",
+      "roomId": "11111111-1111-4111-8111-111111111111",
+      "agentsV2": true,
+      "collabV1": true
+    },
+    {
+      "op": "task_relay_get",
+      "roomId": "11111111-1111-4111-8111-111111111111",
+      "agentsV2": true,
+      "collabV1": true,
+      "relayId": "22222222-2222-4222-8222-222222222222"
+    }
+  ],
+  "invalidRequests": [
+    {
+      "label": "propose 缺少 agentsV2 字面量",
+      "payload": {
+        "op": "task_relay_propose",
+        "roomId": "11111111-1111-4111-8111-111111111111",
+        "collabV1": true,
+        "requestId": "r-1",
+        "expectedVersion": 0,
+        "topicId": "33333333-3333-4333-8333-333333333333",
+        "sourceSeq": 1,
+        "goal": "虚构目标",
+        "acceptance": "虚构验收",
+        "scope": {"people": [{"role": "proposer", "uid": "dev"}, {"role": "tester", "uid": "qa"}, {"role": "fixer", "uid": "qa"}, {"role": "acceptor", "uid": "ops"}], "deadlineMs": 1798790400000, "steps": [{"id": "check", "label": "首测复现"}]},
+        "participants": {"testerUid": "qa", "fixerUid": "qa", "acceptorUid": "ops"},
+        "inputArtifactId": "44444444-4444-4444-8444-444444444444",
+        "inputArtifactVersion": 1
+      }
+    },
+    {
+      "label": "propose 缺少 collabV1 字面量",
+      "payload": {
+        "op": "task_relay_propose",
+        "roomId": "11111111-1111-4111-8111-111111111111",
+        "agentsV2": true,
+        "requestId": "r-1",
+        "expectedVersion": 0,
+        "topicId": "33333333-3333-4333-8333-333333333333",
+        "sourceSeq": 1,
+        "goal": "虚构目标",
+        "acceptance": "虚构验收",
+        "scope": {"people": [{"role": "proposer", "uid": "dev"}, {"role": "tester", "uid": "qa"}, {"role": "fixer", "uid": "qa"}, {"role": "acceptor", "uid": "ops"}], "deadlineMs": 1798790400000, "steps": [{"id": "check", "label": "首测复现"}]},
+        "participants": {"testerUid": "qa", "fixerUid": "qa", "acceptorUid": "ops"},
+        "inputArtifactId": "44444444-4444-4444-8444-444444444444",
+        "inputArtifactVersion": 1
+      }
+    },
+    {
+      "label": "propose 未知键 proposerUid",
+      "payload": {
+        "op": "task_relay_propose",
+        "roomId": "11111111-1111-4111-8111-111111111111",
+        "agentsV2": true,
+        "collabV1": true,
+        "requestId": "r-1",
+        "expectedVersion": 0,
+        "topicId": "33333333-3333-4333-8333-333333333333",
+        "sourceSeq": 1,
+        "goal": "虚构目标",
+        "acceptance": "虚构验收",
+        "scope": {"people": [{"role": "proposer", "uid": "dev"}, {"role": "tester", "uid": "qa"}, {"role": "fixer", "uid": "qa"}, {"role": "acceptor", "uid": "ops"}], "deadlineMs": 1798790400000, "steps": [{"id": "check", "label": "首测复现"}]},
+        "participants": {"testerUid": "qa", "fixerUid": "qa", "acceptorUid": "ops"},
+        "inputArtifactId": "44444444-4444-4444-8444-444444444444",
+        "inputArtifactVersion": 1,
+        "proposerUid": "dev"
+      }
+    },
+    {
+      "label": "propose requestId 含空格与感叹号",
+      "payload": {
+        "op": "task_relay_propose",
+        "roomId": "11111111-1111-4111-8111-111111111111",
+        "agentsV2": true,
+        "collabV1": true,
+        "requestId": "bad id!",
+        "expectedVersion": 0,
+        "topicId": "33333333-3333-4333-8333-333333333333",
+        "sourceSeq": 1,
+        "goal": "虚构目标",
+        "acceptance": "虚构验收",
+        "scope": {"people": [{"role": "proposer", "uid": "dev"}, {"role": "tester", "uid": "qa"}, {"role": "fixer", "uid": "qa"}, {"role": "acceptor", "uid": "ops"}], "deadlineMs": 1798790400000, "steps": [{"id": "check", "label": "首测复现"}]},
+        "participants": {"testerUid": "qa", "fixerUid": "qa", "acceptorUid": "ops"},
+        "inputArtifactId": "44444444-4444-4444-8444-444444444444",
+        "inputArtifactVersion": 1
+      }
+    },
+    {
+      "label": "propose expectedVersion 为负",
+      "payload": {
+        "op": "task_relay_propose",
+        "roomId": "11111111-1111-4111-8111-111111111111",
+        "agentsV2": true,
+        "collabV1": true,
+        "requestId": "r-1",
+        "expectedVersion": -1,
+        "topicId": "33333333-3333-4333-8333-333333333333",
+        "sourceSeq": 1,
+        "goal": "虚构目标",
+        "acceptance": "虚构验收",
+        "scope": {"people": [{"role": "proposer", "uid": "dev"}, {"role": "tester", "uid": "qa"}, {"role": "fixer", "uid": "qa"}, {"role": "acceptor", "uid": "ops"}], "deadlineMs": 1798790400000, "steps": [{"id": "check", "label": "首测复现"}]},
+        "participants": {"testerUid": "qa", "fixerUid": "qa", "acceptorUid": "ops"},
+        "inputArtifactId": "44444444-4444-4444-8444-444444444444",
+        "inputArtifactVersion": 1
+      }
+    },
+    {
+      "label": "propose limit=3 超过上限",
+      "payload": {
+        "op": "task_relay_propose",
+        "roomId": "11111111-1111-4111-8111-111111111111",
+        "agentsV2": true,
+        "collabV1": true,
+        "requestId": "r-1",
+        "expectedVersion": 0,
+        "topicId": "33333333-3333-4333-8333-333333333333",
+        "sourceSeq": 1,
+        "goal": "虚构目标",
+        "acceptance": "虚构验收",
+        "scope": {"people": [{"role": "proposer", "uid": "dev"}, {"role": "tester", "uid": "qa"}, {"role": "fixer", "uid": "qa"}, {"role": "acceptor", "uid": "ops"}], "deadlineMs": 1798790400000, "steps": [{"id": "check", "label": "首测复现"}]},
+        "participants": {"testerUid": "qa", "fixerUid": "qa", "acceptorUid": "ops"},
+        "inputArtifactId": "44444444-4444-4444-8444-444444444444",
+        "inputArtifactVersion": 1,
+        "limit": 3
+      }
+    },
+    {
+      "label": "propose limit=0",
+      "payload": {
+        "op": "task_relay_propose",
+        "roomId": "11111111-1111-4111-8111-111111111111",
+        "agentsV2": true,
+        "collabV1": true,
+        "requestId": "r-1",
+        "expectedVersion": 0,
+        "topicId": "33333333-3333-4333-8333-333333333333",
+        "sourceSeq": 1,
+        "goal": "虚构目标",
+        "acceptance": "虚构验收",
+        "scope": {"people": [{"role": "proposer", "uid": "dev"}, {"role": "tester", "uid": "qa"}, {"role": "fixer", "uid": "qa"}, {"role": "acceptor", "uid": "ops"}], "deadlineMs": 1798790400000, "steps": [{"id": "check", "label": "首测复现"}]},
+        "participants": {"testerUid": "qa", "fixerUid": "qa", "acceptorUid": "ops"},
+        "inputArtifactId": "44444444-4444-4444-8444-444444444444",
+        "inputArtifactVersion": 1,
+        "limit": 0
+      }
+    },
+    {
+      "label": "propose 人员范围不足四种角色",
+      "payload": {
+        "op": "task_relay_propose",
+        "roomId": "11111111-1111-4111-8111-111111111111",
+        "agentsV2": true,
+        "collabV1": true,
+        "requestId": "r-1",
+        "expectedVersion": 0,
+        "topicId": "33333333-3333-4333-8333-333333333333",
+        "sourceSeq": 1,
+        "goal": "虚构目标",
+        "acceptance": "虚构验收",
+        "scope": {"people": [{"role": "proposer", "uid": "dev"}, {"role": "tester", "uid": "qa"}, {"role": "fixer", "uid": "qa"}], "deadlineMs": 1798790400000, "steps": [{"id": "check", "label": "首测复现"}]},
+        "participants": {"testerUid": "qa", "fixerUid": "qa", "acceptorUid": "ops"},
+        "inputArtifactId": "44444444-4444-4444-8444-444444444444",
+        "inputArtifactVersion": 1
+      }
+    },
+    {
+      "label": "propose 范围人员与参与人不一致",
+      "payload": {
+        "op": "task_relay_propose",
+        "roomId": "11111111-1111-4111-8111-111111111111",
+        "agentsV2": true,
+        "collabV1": true,
+        "requestId": "r-1",
+        "expectedVersion": 0,
+        "topicId": "33333333-3333-4333-8333-333333333333",
+        "sourceSeq": 1,
+        "goal": "虚构目标",
+        "acceptance": "虚构验收",
+        "scope": {"people": [{"role": "proposer", "uid": "dev"}, {"role": "tester", "uid": "qa"}, {"role": "fixer", "uid": "qa2"}, {"role": "acceptor", "uid": "ops"}], "deadlineMs": 1798790400000, "steps": [{"id": "check", "label": "首测复现"}]},
+        "participants": {"testerUid": "qa", "fixerUid": "qa", "acceptorUid": "ops"},
+        "inputArtifactId": "44444444-4444-4444-8444-444444444444",
+        "inputArtifactVersion": 1
+      }
+    },
+    {
+      "label": "propose 步骤为空",
+      "payload": {
+        "op": "task_relay_propose",
+        "roomId": "11111111-1111-4111-8111-111111111111",
+        "agentsV2": true,
+        "collabV1": true,
+        "requestId": "r-1",
+        "expectedVersion": 0,
+        "topicId": "33333333-3333-4333-8333-333333333333",
+        "sourceSeq": 1,
+        "goal": "虚构目标",
+        "acceptance": "虚构验收",
+        "scope": {"people": [{"role": "proposer", "uid": "dev"}, {"role": "tester", "uid": "qa"}, {"role": "fixer", "uid": "qa"}, {"role": "acceptor", "uid": "ops"}], "deadlineMs": 1798790400000, "steps": []},
+        "participants": {"testerUid": "qa", "fixerUid": "qa", "acceptorUid": "ops"},
+        "inputArtifactId": "44444444-4444-4444-8444-444444444444",
+        "inputArtifactVersion": 1
+      }
+    },
+    {
+      "label": "propose 参与人含 proposerUid",
+      "payload": {
+        "op": "task_relay_propose",
+        "roomId": "11111111-1111-4111-8111-111111111111",
+        "agentsV2": true,
+        "collabV1": true,
+        "requestId": "r-1",
+        "expectedVersion": 0,
+        "topicId": "33333333-3333-4333-8333-333333333333",
+        "sourceSeq": 1,
+        "goal": "虚构目标",
+        "acceptance": "虚构验收",
+        "scope": {"people": [{"role": "proposer", "uid": "dev"}, {"role": "tester", "uid": "qa"}, {"role": "fixer", "uid": "qa"}, {"role": "acceptor", "uid": "ops"}], "deadlineMs": 1798790400000, "steps": [{"id": "check", "label": "首测复现"}]},
+        "participants": {"proposerUid": "ops", "testerUid": "qa", "fixerUid": "qa", "acceptorUid": "ops"},
+        "inputArtifactId": "44444444-4444-4444-8444-444444444444",
+        "inputArtifactVersion": 1
+      }
+    },
+    {
+      "label": "propose 执行人与验收人相同",
+      "payload": {
+        "op": "task_relay_propose",
+        "roomId": "11111111-1111-4111-8111-111111111111",
+        "agentsV2": true,
+        "collabV1": true,
+        "requestId": "r-1",
+        "expectedVersion": 0,
+        "topicId": "33333333-3333-4333-8333-333333333333",
+        "sourceSeq": 1,
+        "goal": "虚构目标",
+        "acceptance": "虚构验收",
+        "scope": {"people": [{"role": "proposer", "uid": "dev"}, {"role": "tester", "uid": "ops"}, {"role": "fixer", "uid": "ops"}, {"role": "acceptor", "uid": "ops"}], "deadlineMs": 1798790400000, "steps": [{"id": "check", "label": "首测复现"}]},
+        "participants": {"testerUid": "ops", "fixerUid": "ops", "acceptorUid": "ops"},
+        "inputArtifactId": "44444444-4444-4444-8444-444444444444",
+        "inputArtifactVersion": 1
+      }
+    },
+    {"label": "未知 op task_relay_cancel", "payload": {"op": "task_relay_cancel", "roomId": "11111111-1111-4111-8111-111111111111"}},
+    {
+      "label": "confirm 未同意 consent=false",
+      "payload": {"op": "task_relay_confirm", "roomId": "11111111-1111-4111-8111-111111111111", "agentsV2": true, "collabV1": true, "requestId": "r-2", "expectedVersion": 1, "relayId": "22222222-2222-4222-8222-222222222222", "consent": false}
+    },
+    {
+      "label": "confirm expectedVersion=0",
+      "payload": {"op": "task_relay_confirm", "roomId": "11111111-1111-4111-8111-111111111111", "agentsV2": true, "collabV1": true, "requestId": "r-2", "expectedVersion": 0, "relayId": "22222222-2222-4222-8222-222222222222", "consent": true}
+    },
+    {
+      "label": "confirm 缺少 relayId",
+      "payload": {"op": "task_relay_confirm", "roomId": "11111111-1111-4111-8111-111111111111", "agentsV2": true, "collabV1": true, "requestId": "r-2", "expectedVersion": 1, "consent": true}
+    },
+    {
+      "label": "confirm 未知键 actorUid",
+      "payload": {"op": "task_relay_confirm", "roomId": "11111111-1111-4111-8111-111111111111", "agentsV2": true, "collabV1": true, "requestId": "r-2", "expectedVersion": 1, "relayId": "22222222-2222-4222-8222-222222222222", "consent": true, "actorUid": "ops"}
+    },
+    {
+      "label": "result outcome 未知",
+      "payload": {"op": "task_relay_result", "roomId": "11111111-1111-4111-8111-111111111111", "agentsV2": true, "collabV1": true, "requestId": "r-3", "expectedVersion": 3, "relayId": "22222222-2222-4222-8222-222222222222", "roundNo": 1, "outcome": "abandoned", "artifactId": "44444444-4444-4444-8444-444444444444", "artifactVersion": 1}
+    },
+    {
+      "label": "result 缺 artifactVersion",
+      "payload": {"op": "task_relay_result", "roomId": "11111111-1111-4111-8111-111111111111", "agentsV2": true, "collabV1": true, "requestId": "r-3", "expectedVersion": 3, "relayId": "22222222-2222-4222-8222-222222222222", "roundNo": 1, "outcome": "passed", "artifactId": "44444444-4444-4444-8444-444444444444"}
+    },
+    {
+      "label": "result roundNo=0",
+      "payload": {"op": "task_relay_result", "roomId": "11111111-1111-4111-8111-111111111111", "agentsV2": true, "collabV1": true, "requestId": "r-3", "expectedVersion": 3, "relayId": "22222222-2222-4222-8222-222222222222", "roundNo": 0, "outcome": "passed", "artifactId": "44444444-4444-4444-8444-444444444444", "artifactVersion": 1}
+    },
+    {
+      "label": "result 未知键 actorUid",
+      "payload": {"op": "task_relay_result", "roomId": "11111111-1111-4111-8111-111111111111", "agentsV2": true, "collabV1": true, "requestId": "r-3", "expectedVersion": 3, "relayId": "22222222-2222-4222-8222-222222222222", "roundNo": 1, "outcome": "passed", "artifactId": "44444444-4444-4444-8444-444444444444", "artifactVersion": 1, "actorUid": "ops"}
+    },
+    {
+      "label": "result artifactId 为短 SHA",
+      "payload": {"op": "task_relay_result", "roomId": "11111111-1111-4111-8111-111111111111", "agentsV2": true, "collabV1": true, "requestId": "r-3", "expectedVersion": 3, "relayId": "22222222-2222-4222-8222-222222222222", "roundNo": 1, "outcome": "passed", "artifactId": "0a1b2c3", "artifactVersion": 1}
+    },
+    {
+      "label": "control 未允许的动作 cancel",
+      "payload": {"op": "task_relay_control", "roomId": "11111111-1111-4111-8111-111111111111", "agentsV2": true, "collabV1": true, "requestId": "r-4", "expectedVersion": 4, "relayId": "22222222-2222-4222-8222-222222222222", "action": "cancel"}
+    },
+    {
+      "label": "control expectedVersion=0",
+      "payload": {"op": "task_relay_control", "roomId": "11111111-1111-4111-8111-111111111111", "agentsV2": true, "collabV1": true, "requestId": "r-4", "expectedVersion": 0, "relayId": "22222222-2222-4222-8222-222222222222", "action": "stop"}
+    },
+    {"label": "get 未知键 write", "payload": {"op": "task_relay_get", "roomId": "11111111-1111-4111-8111-111111111111", "agentsV2": true, "collabV1": true, "write": true}},
+    {"label": "get collabV1=false", "payload": {"op": "task_relay_get", "roomId": "11111111-1111-4111-8111-111111111111", "agentsV2": true, "collabV1": false}},
+    {"label": "get relayId 非 UUID", "payload": {"op": "task_relay_get", "roomId": "11111111-1111-4111-8111-111111111111", "agentsV2": true, "collabV1": true, "relayId": "relay-1"}}
+  ],
+  "summaryCases": [
+    {"phase": "pending_consent", "attempt": 0, "limit": 2, "summaryPhase": "progress", "heading": "接力进展：待确认（已修复 {attempt}/{limit} 次）"},
+    {"phase": "check", "attempt": 0, "limit": 2, "summaryPhase": "progress", "heading": "接力进展：首测（已修复 {attempt}/{limit} 次）"},
+    {"phase": "fix", "attempt": 1, "limit": 2, "summaryPhase": "progress", "heading": "接力进展：修订（已修复 {attempt}/{limit} 次）"},
+    {"phase": "retest", "attempt": 1, "limit": 2, "summaryPhase": "progress", "heading": "接力进展：复核（已修复 {attempt}/{limit} 次）"},
+    {"phase": "paused", "attempt": 1, "limit": 2, "summaryPhase": "progress", "heading": "接力进展：已暂停（已修复 {attempt}/{limit} 次）"},
+    {"phase": "blocked", "blockReason": "version_mismatch", "attempt": 1, "limit": 2, "summaryPhase": "blocked", "heading": "接力进展：已阻塞（版本不符）"},
+    {"phase": "blocked", "blockReason": "environment_failed", "attempt": 1, "limit": 2, "summaryPhase": "blocked", "heading": "接力进展：已阻塞（环境失败）"},
+    {"phase": "blocked", "blockReason": "disconnected", "attempt": 1, "limit": 2, "summaryPhase": "blocked", "heading": "接力进展：已阻塞（失联）"},
+    {"phase": "blocked", "blockReason": "unauthorized", "attempt": 1, "limit": 2, "summaryPhase": "blocked", "heading": "接力进展：已阻塞（无授权）"},
+    {"phase": "passed", "attempt": 1, "limit": 2, "summaryPhase": "terminal", "terminalBasis": "result", "heading": "接力结果：已通过（修复 {attempt} 次）"},
+    {"phase": "not_reproduced", "attempt": 0, "limit": 2, "summaryPhase": "terminal", "terminalBasis": "not_reproduced", "heading": "接力结论：未复现（修复 {attempt} 次）"},
+    {"phase": "limit_reached", "attempt": 2, "limit": 2, "summaryPhase": "terminal", "terminalBasis": "failed", "heading": "接力结论：已达修复上限（{attempt}/{limit} 次）"},
+    {"phase": "stopped", "attempt": 1, "limit": 2, "summaryPhase": "terminal", "terminalBasis": "failed", "heading": "接力结论：已停止（修复 {attempt} 次）"}
+  ],
+  "sensitive": [
+    {"label": "Windows 路径", "value": "C:\\Users\\fixture\\secret\\notes.txt"},
+    {"label": "POSIX 路径", "value": "/home/fixture/secret/notes.txt"},
+    {"label": "凭据", "value": "sk-fixture0000000000000000"},
+    {"label": "Bearer", "value": "Bearer fixture-token-value"},
+    {"label": "聊天哨兵", "value": "XHD1-fixture-sentinel"},
+    {"label": "会话标记", "value": "<|im_start|>fixture"}
+  ]
+}
