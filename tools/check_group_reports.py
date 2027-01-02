@@ -258,6 +258,30 @@ def forbid_private_cross(sources, secrets):
                 raise AssertionError(("forbid_private_cross", where, secret[:24]))
 
 
+# D04 (#37): the relay state machine writes no group message of its own. The
+# group may only ever see a conclusion that was submitted through the existing
+# C02 path; round names, relay phase labels and per-round process text must
+# never reach the screen. C05 regression data contains no relay traffic, so
+# the guard is a free assertion there and is imported by check_relay_flow.py.
+RELAY_PROCESS_MARKERS = (
+    "接力进展",
+    "接力结果",
+    "接力结论",
+    "首测（不计次数）",
+    "修订 第",
+    "复核 第",
+    "轮次交付",
+    "task_relay_",
+)
+
+
+def forbid_relay_process(screen, extra=()):
+    for text in screen:
+        for marker in (*RELAY_PROCESS_MARKERS, *extra):
+            if marker in text:
+                raise AssertionError(("forbid_relay_process", marker, text[:60]))
+
+
 # ---------------------------------------------------------------------------
 # Acceptance document consistency (never lets synthetic timings pass as trial data)
 # ---------------------------------------------------------------------------
@@ -349,6 +373,7 @@ class Lab:
                 break
             self.room.expected.append(self.pending.pop(0))
         if screen == self.room.expected:
+            forbid_relay_process(screen)
             return
         extra = screen[len(self.room.expected):]
         behind = max(0, len(screen) - len(self.room.expected))

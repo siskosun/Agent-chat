@@ -689,3 +689,92 @@ stop` 全为真、`reasons==[]`、未撤销、`permission_ok`）且本步以下�
   `tests/fixtures/relay-runner.json` 与 `docs/WORK-MODE.md` 第 11 节、`docs/VERIFICATION.md` 新增节即可；
   不改任何既有产品模块/测试/工具/Halo/依赖/迁移，遗留 `relay_*` 密封记录无代码回读、无害。现场回退见
   计划 ROLLBACK（关闭自动命令入口、保留手动入口与审计、不中止未经确认的其他本机进程）。
+
+## 12. D04 跨仓自动接力故障演练（#37）
+
+### 12.1 范围声明与结论
+
+本节描述 D04（Issue #37）的跨仓故障演练合同：在**本机回环、隔离 PostgreSQL、假飞书传输、合成
+设备、执行器替身（只记录结构化请求并返回白名单结论）、合成能力证据**上，对已合入两仓 main 的
+D01（Halo `room-relay` 五 op 状态机）、D03（Halo 接力网页）、D02（`xinghuan/relay_runner.py`）
+做端到端演练，**区分真的执行和仅有对话**。演练脚本为 `tools/check_relay_flow.py`；共享改动只有
+`tools/group_sandbox.mts` 内默认关闭的只读 `relay` 探针与显式 `relayTick` 夹具，以及
+`tools/check_group_reports.py` 内默认无感的群屏守卫 `forbid_relay_process`。
+
+**本单不代表真实自动执行已可用**：本机 T02 实测结论为 `manual_only`（`main.py --check` 退出 15，
+codex 为 npm shim），演练中的全部"自动执行"只是替身分支（`synthetic=True` → 证据
+`simulation_only`），逐条证据 `provesAutomaticExecution=false`；`verified_sandbox` 记录为 0。
+
+### 12.2 演练结构与判定
+
+三组沙箱、每例独立房间（组内通过网页 `control end` 收尾，保证"一例一房"、互不残留）：
+
+| 组 | 场景 | 覆盖 |
+| --- | --- | --- |
+| G1 语义链 | S1 零修复；S2 一次通过（修=另一位 lead，复核轮走替身分支）；S3 二次通过；S4 两次失败停在上限 | 「测，失败交给另一位修，修后复测」全链；`handoff.to` 精确指向 fixer/proposer；第三次修复请求被服务端拒（`limit_reached`）；复核轮 `claim.inputs` 精确固定修订成果 |
+| G2 权限与角色 | G2a scope.devices 登记错设备（`device_unproven` → 全人工、零替身调用）；G2b `permission_ok=false`（`permission_denied`）；G2c 交换角色（tester=lead、fixer=qa，复核轮替身分支通过）；G2d 访谈资料核对样例（步骤 id 不与轮次同名 → `phase_mismatch` 全人工，状态机照常走完） | 不能证明的步骤一律人工；`manual_entry` 零调用、`dispatch:"none"` |
+| G3 故障注入 | N1 提交前离线（账本 `unknown`，同 `requestId` 显式 `reconcile` 补发恰一次）；N2 领取后暂停（零新增替身调用、attemptId 不变、恢复后本机止损粘滞、转既有 T06 手动提交）；N3 回执前旧版本（`stale_revision` → 账本 `refused` + `result_refused` 阻塞，零自动重试）；N4 重复事件（重复 `on_claimed` 拒绝、重复 `task_submit` 同载荷 `replayed`/异载荷 `conflict`、重复 `relayTick` 快照零新增、重复 `task_relay_result` `replayed` 不二次推进）；N5 撤销设备（`Disconnected` → 失联止损，服务端不虚报终止：租约/任务状态保持原样，rounds 不变） | 记录开始次数、attemptId 关联（本机记录 = 服务端租约）、实际版本、群可见计数、失败原因枚举；原任务未丢、未补发过程、未启动第三轮 |
+
+守卫（均带构造违规自测 4/4 命中、零误报）：`forbid_false_pass`（任何证据不得声称自动执行、
+manual 不可改标）；`forbid_duplicate_side_effect`（tick 幂等快照、替身每 actionKey ≤1 次）；
+`forbid_wrong_version`（服务端 delivered 对 == 本地提交对 == T03 批准对）；`forbid_private_leak`
+（哨兵/tid/路径/凭据不出群屏、设备写、替身请求）；`forbid_relay_process`（群内零接力过程文本，
+交付通知只允许 T03 固定文案 `任务交付已提交/已验收（第 N 版）`——且按 Halo 桥的房间版本 CAS，
+同房间被后续推进取消的 status 行不投递，群屏只保留"真实交付事实子集"）。全部结论
+`reportSubmitted=false`：群里只有过程为零，结论仅是本机候选，未走 C02 外发。
+
+### 12.3 跨仓合同发现（实测为准，均在 D01/D02/T04 既有合同内，本单不改产品代码）
+
+1. **`claim.inputs` 空列表（claim_inputs_empty）**：D01 首测/修订轮任务 `depends_on=[]`，
+   T04 `task_claim` 返回 `inputs=[]`（仅复核轮固定修订成果）；D02 `on_claimed` 的"非空且含本轮
+   固定输入"约定使首测/修订轮**无法记录领取**，自动执行入口对这两类轮次必然拒绝。D02 披露的
+   "步骤 id ↔ 轮次 kind 同名"约定与 Halo 样例 `software_fix`（check/fix/retest）兼容，与
+   `material_tidy`/`evidence_review`（inventory/tidy/audit 等）不兼容（`phase_mismatch` 全人工）。
+2. **同轮种类第 2 次尝试定位歧义（dispatch_ambiguous_step）**：D02 `_step_by_id` 以 stepId 取
+   第一条记录，第 2 次修复后的复核轮无法经公共 `dispatch` API 定位新尝试（命中旧记录被拒），
+   只能转既有 T06 手动提交。
+3. **`task_submit` 幂等重放形状（replayed_shape_mismatch）**：Halo 重放响应为
+   `{...stored, code:"replayed", replayed:true}`，`work_client.parse_submit` 严格形状会拒绝
+   `replayed:true` 额外键——D02 `reconcile` 在"原提交已生效、回执丢失"场景会按畸形转 `unknown`。
+4. **`task_relay_result` 重放视图滞后（replay_view_stale）**：request 账本幂等重放返回账本内
+   首次响应视图（历史 version/phase），当前状态以重放后只读核对为准；D02 `reconcile` 若恢复该
+   视图会写入过期视图（`put_view_unlocked` 仅校验 ledger 自身一致性）。
+5. 其余枚举：`limit_reached_refused`、`offline_unknown`、`phase_paused`、`halt_sticky`、
+   `stale_revision`、`result_refused`、`duplicate_claim`、`submit_conflict`、`disconnected`、
+   `no_claim_record`、`permission_denied`、`device_unproven`、`phase_mismatch`（单遍共 17 条，
+   两遍一致）。建议 1–4 由 Controller 另开跟进单。
+
+### 12.4 验证命令与实测读数（2027-01-02，issue/37 worktree 内串行执行）
+
+环境：Windows 11 + Git Bash；`py -3.12`（3.12.10）、Node v22.23.4；Halo 只读验收源
+Halo 只读验收源 `halo-acceptance-d04` 检出（detached @ a4aff56，含 D01/D03/T04/T05；
+`npm ci`、`npm run build` 均退出 0，`git status --short` 为空，未改任何 Halo 文件）；
+`export PYTHONUTF8=1`、`TEMP/TMP/TMPDIR` 指向 C 盘；沙箱/PG 串行、一次只跑一个。
+从 Agent-chat 根目录逐条执行（`TEAHOUSE_SOURCE` 指向上述已构建 Halo 检出）：
+`py -3.12 tools/check_relay_flow.py`、`py -3.12 tools/check_group_reports.py`、
+`py -3.12 tools/check_group.py`、`py -3.12 -m pytest`。
+
+实测读数：`check_relay_flow.py` **退出 0**，两遍（A/B）各 14 例（G1×4、G2×4、G3×5、WRAP×1）
+UUID 归一后逐例一致；替身调用 8 次、失败原因枚举 17 条、证据 `simulation_only`=14、
+`manual_only`=6、`verified_sandbox`=0、单遍约 35 秒；沙箱回收断言通过（临时库退出、目录删除、
+Node 退出码 0、`{"closed":true}`）。`check_group_reports.py`、`check_group.py`、`pytest` 读数见
+`docs/VERIFICATION.md` 的 D04 节（本单不改既有覆盖，均与基线一致）。
+
+### 12.5 现场检查表（移交 T08 · #10）与未覆盖项
+
+- [ ] 本单全部证据 `provesAutomaticExecution=false`；`verified_sandbox` 正样本仍为零，不代表
+      真实自动执行已可用。
+- [ ] 真实受限适配器/真机 `verified_sandbox`、真实 Codex CLI、真实飞书群/成员目录、生产 Halo、
+      真实 2s worker（演练以显式 `relayTick` 夹具代替，worker 节拍、选主与租约扫描未测）。
+- [ ] 跨仓合同发现 12.3 的 1–4 条待跟进单落地后在现场复核。
+- [ ] 双机、断网/休眠、时钟偏差与并发抢领等现场项按 `docs/GROUP-PILOT.md` 另行登记。
+- 未覆盖：Halo 网页接力界面（D03 页面未用浏览器驱动）、C02 结论真实投递（`reportSubmitted`
+  恒 false，C05/T08 另覆盖）、真实成员目录与授权到期 sweeper。
+
+### 12.6 单内回退
+
+删除 `tools/check_relay_flow.py`，移除 `tools/group_sandbox.mts` 的 `relay` 探针与 `relayTick`
+夹具分支（缺省时不改变任何既有回复键集合与顺序），移除 `tools/check_group_reports.py` 的
+`forbid_relay_process`/`RELAY_PROCESS_MARKERS` 与 `Lab._settle` 中的一行守卫调用，并移除本节与
+`docs/VERIFICATION.md` 的 D04 节即可；不改 `xinghuan/**`、既有测试、依赖与 Halo 任何文件，
+无迁移、无数据残留（沙箱临时库自清理）。现场回退按 D02 第 11 节 ROLLBACK 执行。
