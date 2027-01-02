@@ -337,6 +337,107 @@ try {
     );
     return { table: spec.table, id: spec.id, updated: result.rowCount };
   };
+  // D04 (#37): read-only relay probe, only requested by check_relay_flow.py.
+  // It never writes: only rows of the relay/task/lease tables already written
+  // by Halo's own services inside this sandbox's temporary isolated database.
+  const relayProbe = async (roomId: string | null) => {
+    const q = async (sql: string, params: any[] = []) =>
+      (await db.pool.query(sql, params)).rows;
+    const filter = roomId ? ` AND room::text=$2` : "";
+    const filter2 = roomId ? ` AND r.room::text=$2` : "";
+    const args = roomId ? [db.tenant, roomId] : [db.tenant];
+    return {
+      rooms: await q(
+        `SELECT id::text AS "roomId", state, revision, chat_id AS "chatId", origin
+           FROM room ORDER BY revision, id`,
+      ),
+      topics: await q(
+        `SELECT id::text AS "topicId", room::text AS "roomId", state, title
+           FROM room_topic ORDER BY created_at NULLS LAST, id`,
+      ),
+      relays: await q(
+        `SELECT room::text AS "roomId", id::text AS "relayId", topic_id::text AS "topicId",
+                source_seq::int AS "sourceSeq", phase, attempt::int AS "attempt",
+                limit_max::int AS "limit", version::int AS "version",
+                block_reason AS "blockReason", blocked_from AS "blockedFrom",
+                paused_from AS "pausedFrom", proposer_uid, tester_uid, fixer_uid, acceptor_uid,
+                input_artifact_id::text AS "inputArtifactId",
+                input_artifact_version::int AS "inputArtifactVersion",
+                scope->'steps' AS steps, scope->>'deadlineMs' AS "deadlineMs"
+           FROM room_relay r WHERE tenant=$1${filter2} ORDER BY created_at, id`,
+        args,
+      ),
+      parties: await q(
+        `SELECT room::text AS "roomId", relay::text AS "relayId", role, uid, state, consent
+           FROM room_relay_party WHERE tenant=$1${filter} ORDER BY room, relay, role`,
+        args,
+      ),
+      rounds: await q(
+        `SELECT room::text AS "roomId", relay::text AS "relayId", round_no::int AS "roundNo",
+                kind, attempt_no::int AS "attemptNo", task::text AS "taskId",
+                input_artifact_id::text AS "inputArtifactId",
+                input_artifact_version::int AS "inputArtifactVersion",
+                delivery_state AS "deliveryState",
+                delivered_artifact_id::text AS "deliveredArtifactId",
+                delivered_artifact_version::int AS "deliveredArtifactVersion",
+                outcome, responsible_uid AS "responsibleUid",
+                closed_at IS NOT NULL AS "closed"
+           FROM room_relay_round WHERE tenant=$1${filter} ORDER BY room, relay, round_no`,
+        args,
+      ),
+      relayEvents: await q(
+        `SELECT room::text AS "roomId", relay::text AS "relayId", count(*)::int AS "count"
+           FROM room_relay_event WHERE tenant=$1${filter} GROUP BY room, relay`,
+        args,
+      ),
+      relayRequests: await q(
+        `SELECT room::text AS "roomId", uid, count(*)::int AS "count"
+           FROM room_relay_request WHERE tenant=$1${filter} GROUP BY room, uid`,
+        args,
+      ),
+      tasks: await q(
+        `SELECT room::text AS "roomId", id::text AS "taskId", title,
+                owner_uid AS "ownerUid", reviewer_uid AS "reviewerUid", state,
+                version::int AS "version", attempt_id::text AS "attemptId",
+                attempt_no::int AS "attemptNo", depends_on::text[] AS "dependsOn",
+                submitted_artifact_id::text AS "submittedArtifactId",
+                approved_artifact_id::text AS "approvedArtifactId",
+                blocked_reason AS "blockedReason"
+           FROM room_task WHERE tenant=$1${filter} ORDER BY created_at, id`,
+        args,
+      ),
+      artifacts: await q(
+        `SELECT room::text AS "roomId", id::text AS "artifactId", task::text AS "taskId",
+                version::int AS "version", kind, author_uid AS "authorUid"
+           FROM room_artifact WHERE tenant=$1${filter} ORDER BY created_at, id`,
+        args,
+      ),
+      leases: await q(
+        `SELECT room::text AS "roomId", task::text AS "taskId",
+                attempt_id::text AS "attemptId", attempt_no::int AS "attemptNo",
+                uid, device_id AS "deviceId", state, end_reason AS "endReason",
+                ended_at IS NOT NULL AS "ended"
+           FROM room_task_lease WHERE tenant=$1${filter} ORDER BY created_at, attempt_id`,
+        args,
+      ),
+      outbox: await q(
+        `SELECT room::text AS "roomId", seq::int AS "seq", category, channel, state,
+                attempts::int AS "attempts", needs_check AS "needsCheck",
+                retry_at IS NOT NULL AS "retry", text
+           FROM room_outbox WHERE tenant=$1${filter} ORDER BY room, seq`,
+        args,
+      ),
+    };
+  };
+  // D04 (#37): explicit relayTick fixture, only when a line carries
+  // {"relayTick": true}. It runs Halo's own relay consumer (sweepRelayTx via
+  // relayTick — the same function the real 2s room-tasks worker calls) exactly
+  // once against this sandbox's temporary isolated database. It is never
+  // invoked by default and never touches any other database.
+  const relayTickOnce = async () => {
+    const { relayTick } = await load("apps/worker/room-tasks.ts");
+    return relayTick(db, Date.now(), process.env);
+  };
   reply({ origin });
   for await (const line of input) {
     if (JSON.parse(line).hang)
@@ -356,6 +457,8 @@ try {
       focus: focusOpts,
       sync: wantSync,
       expire,
+      relay: wantRelay,
+      relayTick: wantRelayTick,
     } = JSON.parse(line);
     if (members) ids = members;
     if (lost) lose = true;
@@ -421,6 +524,11 @@ try {
       extra.focus = await focusProbe(focusOpts.roomId);
     if (wantSync === true) extra.sync = await syncProbe();
     if (expire) extra.expired = await expireFixture(expire);
+    if (wantRelay === true)
+      extra.relay = await relayProbe(
+        typeof focusOpts?.roomId === "string" ? focusOpts.roomId : null,
+      );
+    if (wantRelayTick === true) extra.relayTicked = await relayTickOnce();
     reply({
       ...snapshot,
       screen: [...screen.values()],

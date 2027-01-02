@@ -445,3 +445,96 @@ python -m pytest
   `589 passed`、全量 `1056 passed`、离屏 31 行 `PASS`、协作/群组/汇报 44/W06 52 与 `main.py --check`
   exit 15 不变。现场回退见计划 ROLLBACK（关闭自动命令入口、保留手动核对入口与全部 `relay_*`/`work_*`
   记录、不中止未经确认的其他本机进程）。
+
+## v0.6 跨仓自动接力故障演练（D04）离线验证
+
+2027-01-02。范围声明：本节只证明**本机回环、隔离 PostgreSQL、假飞书传输、合成设备、执行器替身、
+合成能力证据**上的 D04 跨仓自动接力故障演练（Issue #37）可重复通过，且真实 Halo D01/D03/T03/T04
+服务与已合入的 D02 桌面执行器在演练路径上行为符合合同；不构成试点放行，不等于真实自动执行可用、
+真实飞书能力或真机 `verified_sandbox`，现场项全部未测（保持开放）。本单新增
+`tools/check_relay_flow.py`；共享改动为 `tools/group_sandbox.mts` 追加默认关闭的只读 `relay` 探针
+与显式 `relayTick` 夹具（缺省时既有回复键集合与顺序逐字不变）、`tools/check_group_reports.py`
+追加默认无感的群屏守卫 `forbid_relay_process`（含 `RELAY_PROCESS_MARKERS` 常量与 `Lab._settle`
+等值路径一行调用）、`docs/WORK-MODE.md` 文末追加第 12 节与本节；不改 `xinghuan/**`、`tests/**`、
+既有脚本行为、`requirements-build.txt`、`pyproject.toml`、`README.md` 与 Halo 任何文件。
+
+- 版本与基线：Agent-chat `main` 基线 `6efc4f098594fc8200b54e2c432e7142442e20a1` + 本单（Issue #37）
+  未提交工作区改动；实施在独立 worktree `D:/Documents/agent-chat-worktrees/issue-37`（分支
+  `issue/37`，未提交、未推送），HEAD 仍为基线；主检出与 Halo 目录均未改动。前置合同只读对照：
+  D01（Halo `docs/room-relay.md`、`packages/domain/room-relay.ts`、`packages/db/room-relay.ts`）、
+  D02（`xinghuan/relay_runner.py`）、T06（`work_client.py`）、T02（`work_review.py`）、
+  C03（`group_report.py`）。
+- 环境：Windows 11 + Git Bash；`py -3.12`（3.12.10）；Node v22.23.4；Halo 只读验收源
+  `D:/Documents/halo-worktrees/halo-acceptance-d04`（detached @ `a4aff56`，含 D01/T04/T05/D03；
+  `npm ci` 退出 0（366 包）、`npm run build` 退出 0，`git status --short` 为空，未改/未暂存/未提交
+  任何 Halo 文件）；`export PYTHONUTF8=1`、`TEAHOUSE_SOURCE=...`、`TEMP/TMP/TMPDIR` 指向 C 盘；
+  沙箱/PG 串行、一次只跑一个；不连真实飞书/生产/真实 Codex。
+- 命令、真实退出码与读数（从 Agent-chat 根目录串行执行）：
+  - `py -3.12 tools/check_relay_flow.py`：退出 **0**。守卫自测 4/4 命中、零误报；A/B 两遍各
+    **14 例**（G1 S1–S4、G2a–G2d、G3 N1–N5、WRAP）UUID 归一后逐例一致（不依赖遗留数据）；
+    每遍替身调用 **8** 次、失败原因枚举 **17** 条、13 个房间、群屏 41 条全部为飞书入口固定通知与
+    T03 交付固定文案（接力过程文本 0）；证据 `simulation_only`=14、`manual_only`=6、
+    `verified_sandbox`=0，全部 `provesAutomaticExecution=false`；每例沙箱回收断言通过；单遍约 35 秒。
+  - `py -3.12 tools/check_group_reports.py`：退出 **0**（44 例，分组 S1:12,S2:6,S3A:5,S3B:2,S3C:2,
+    S3D:3,S4:4,S5:10；守卫自测 5/5、文档配对行=5；与本单改动前基线一致，`_settle` 新增守卫无告警）。
+  - `py -3.12 tools/check_group.py`：退出 **0**（一期群消息 29 条、确认回答 7 条、剩余任务 0；
+    agentsV2 13 条；与基线一致，含本单 `group_sandbox.mts` 改动的缺省路径回归）。
+  - `py -3.12 -m pytest`：退出 **0**（**1177 passed**，基线 1177 零增减零跳过）。
+  - `py -3.12 main.py --check`：退出 **15**（本机既有环境基线：codex 为 npm shim，T02 实测
+    `manual_only`；不计通过，与改动前一致）。
+- 覆盖与实际断言（详见 `tools/check_relay_flow.py` 与 `docs/WORK-MODE.md` 第 12 节）：
+  - 语义链（G1，真实 Halo 状态机 + 真实 `/duet/rpc` 严格信封 + 真实 T04/T03 + D02 runner）：
+    S1 零修复 passed（`handoff`/`public_conclusion` 仅本机候选、`reportSubmitted=false`）；S2/S3
+    「测（qa）→ defect_confirmed → 修订（lead，另一位）→ 交付 → 复核轮替身分支自动执行并提交 →
+    T03 验收 → `relayTick` 交付核对 → 验收回传」通过（attempt 1/2）；S4 两次失败 →
+    `limit_reached`（rounds=5、第三次修复请求被服务端 `limit_reached` 拒绝、`handoff.to`=发起人、
+    runner 止损 `limit_reached`）。
+  - 权限与角色（G2）：G2a scope.devices 登记他机 → `device_unproven` 全人工且零替身调用；
+    G2b `permission_ok=false` → `permission_denied`、未记录领取的 dispatch 被拒；G2c 交换角色
+    （tester=lead/fixer=qa）复核轮替身分支通过；G2d 访谈资料核对样例（inventory/tidy/audit 与轮次
+    不同名）→ `phase_mismatch` 全人工走完并通过。
+  - 故障注入（G3，领取后/提交前后/回执前后）：N1 提交前离线 → 账本 `unknown`、重试被拒、显式
+    `reconcile` 以同 `requestId` 同载荷补发恰一次（载荷逐键等于账本）后 `passed`；N2 领取后暂停 →
+    `phase_paused` 止损、替身零新增调用、attemptId 前后一致、恢复后止损粘滞、既有 T06 信封手动提交
+    完成；N3 回执前注入旧版本 → 服务端 `stale_revision` → 账本 `refused` + `result_refused` 阻塞、
+    tick 后零新增（无自动重试）；N4 重复 `on_claimed`（`重复领取` 拒绝、替身计数不变）、重复
+    `task_submit`（同 requestId 同载荷 `replayed`、异载荷 `conflict` 且零新增成果）、重复
+    `relayTick`（tasks/rounds/artifacts/events 快照零新增）、重复 `task_relay_result`（`replayed`
+    且当前 relay 零二次推进）；N5 撤销设备 → 只读刷新 `Disconnected` → 失联止损、dispatch 拒绝、
+    服务端租约/任务状态与 attemptId 保持原样（不虚报终止）、发起人 `control stop` 后终态、rounds=1。
+  - 守卫与判定：群屏只允许飞书入口固定通知与 T03 `taskNoticeText` 固定文案（实测 Halo 桥按房间
+    版本 CAS 投递 status 行，被后续推进取消的行不投递，故群屏为"真实交付事实子集"，逐条白名单
+    校验）；每例记录开始次数、attemptId 关联（本机 `relay_step` = 服务端 `room_task_lease`）、
+    实际版本（round delivered 对 == 本地提交对 == T03 批准对）、群可见计数与失败原因枚举；全部
+    结论 `reportSubmitted=false`。
+- 验收证据分表登记（三值互不替代，不把 manual/模拟写成自动执行通过）：
+
+  | 证据分类 | 本单来源 | 证明了什么 | 不证明什么 |
+  | --- | --- | --- | --- |
+  | 仅模拟 `simulation_only` | 替身 + 合成能力证据 + 真 Halo 状态机/端口（`synthetic=True`） | 分支逻辑、止损、幂等与故障路径在真实跨仓合同下按设计工作 | 真实执行、真机能力 |
+  | `manual_only` | 本机 T02 真能力结论与 `manual_entry`/人工路径 | 手动入口零替身调用、零自动写、零成功回执；`provesManualPath=true` | 自动接力可运行 |
+  | `verified_sandbox`（合成/真机） | 本单未产生任何 `verified_sandbox` 记录（`synthetic=True` 时一律 `simulation_only`） | — | 真机隔离执行 |
+
+- 跨仓合同发现（实测，未修，建议另开单）：① D01 首测/修订轮 `task_claim` 返回 `inputs=[]`
+  （`depends_on=[]`），D02 `on_claimed` 的非空 inputs 约定使这两类轮次无法自动执行（演练中该
+  拒绝被显式断言并枚举为 `claim_inputs_empty`）；② D02 `_step_by_id` 以 stepId 取首条记录，第 2
+  次复核轮 `dispatch` 无法定位新尝试（`dispatch_ambiguous_step`）；③ Halo `task_submit` 幂等重放
+  响应含额外 `replayed:true` 键，`work_client.parse_submit` 严格形状拒绝（`replayed_shape_mismatch`）；
+  ④ `task_relay_result` request 账本重放返回首次响应视图（历史 version/phase），D02 `reconcile`
+  恢复该视图会写入过期视图（`replay_view_stale`）。另实测 Halo 桥对 status 通知按房间版本 CAS
+  取消旧行（群屏只见最新交付事实），演练按"固定文案子集"核对。
+- 未覆盖项：真实 Halo 2s room-tasks worker（演练以显式 `relayTick` 夹具等价驱动 `sweepRelayTx`，
+  worker 节拍/选主/租约扫描未测）、真实受限适配器与真机 `verified_sandbox`、真实 Codex CLI、
+  真实飞书群/成员目录/回执、生产 Halo 与真实网络切换、C02 结论真实投递（`reportSubmitted` 恒
+  false）、Halo 网页接力界面（D03 页面未驱动浏览器）、双机/休眠/时钟偏差/并发抢领。
+- 与计划文字的出入（实测为准，均在 WRITE_SCOPE 内）：演练设备直接经 `Tea` 严格信封与 T03 网页
+  动作驱动（未接 T06 `WorkClient` 面板链路，`submit_work` 的 work 端口以同一严格信封注入）；
+  每例独立房间并以网页 `control end` 收尾（飞书入口一群仅允许一间进行中房间）；故障恢复
+  （resume/stop）在 D02 本地止损粘滞后改经原始严格信封由发起人显式执行，本机止损记录不回滚——
+  均已在脚本内注明。
+- 单内回退：删除新增 `tools/check_relay_flow.py`，移除 `tools/group_sandbox.mts` 的 `relay` 探针
+  与 `relayTick` 夹具分支、`tools/check_group_reports.py` 的 `forbid_relay_process`/
+  `RELAY_PROCESS_MARKERS` 常量与 `Lab._settle` 等值路径一行调用，并移除 `docs/WORK-MODE.md`
+  第 12 节与本节即可；不改 `xinghuan/**`、既有测试/工具行为、依赖与 Halo 任何文件，无迁移、
+  无数据残留（沙箱临时库自清理）。回退后各回归应回到基线：`check_group_reports.py` 44 例退出 0、
+  `check_group.py` 退出 0、`pytest` 1177 passed、`main.py --check` exit 15 不变。
